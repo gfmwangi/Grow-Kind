@@ -3,6 +3,16 @@
 const SETTINGS_KEY = "studyTimerSettings";
 const SOUND_KEY = "studyTimerSoundEnabled";
 const RING_CIRCUMFERENCE = 2 * Math.PI * 88;
+const {
+  createTimerState,
+  startTimer: startTimerState,
+  advanceTimer,
+  pauseTimer: pauseTimerState,
+  startNextPhase,
+  resetTimer: resetTimerState,
+  createSubmissionGuard
+} = window.GrowKindTimer;
+const { postCompletedSession } = window.GrowKindSessionApi;
 
 const elements = {
   timerDisplay: document.querySelector("#timerDisplay"),
@@ -12,6 +22,11 @@ const elements = {
   progressRing: document.querySelector("#progressRing"),
   toggleButton: document.querySelector("#toggleButton"),
   resetButton: document.querySelector("#resetButton"),
+  completionActions: document.querySelector("#completionActions"),
+  retrySaveButton: document.querySelector("#retrySaveButton"),
+  nextPhaseButton: document.querySelector("#nextPhaseButton"),
+  repeatPhaseButton: document.querySelector("#repeatPhaseButton"),
+  timerNote: document.querySelector("#timerNote"),
   soundButton: document.querySelector("#soundButton"),
   soundButtonText: document.querySelector("#soundButtonText"),
   studyDuration: document.querySelector("#studyDuration"),
@@ -27,16 +42,10 @@ const settings = loadSettings();
 let soundEnabled = localStorage.getItem(SOUND_KEY) !== "false";
 let audioContext;
 let stats = { totalSessions: 0, todaySessions: 0 };
-
-const timer = {
-  phase: "study",
-  remainingSeconds: settings.studyMinutes * 60,
-  phaseLengthSeconds: settings.studyMinutes * 60,
-  isRunning: false,
-  hasStarted: false,
-  endTime: null,
-  intervalId: null
-};
+const timer = createTimerState(settings);
+timer.intervalId = null;
+const submissionGuard = createSubmissionGuard();
+let completionSaveState = "idle";
 
 function loadSettings() {
   try {
@@ -73,13 +82,30 @@ function renderTimer() {
 
   document.body.dataset.phase = timer.phase;
   elements.timerTime.textContent = formatTime(timer.remainingSeconds);
-  elements.timerDisplay.setAttribute(
-    "aria-label",
-    `${formatSpokenTime(timer.remainingSeconds)} remaining in ${phaseName.toLowerCase()}`
-  );
-  elements.phaseBadge.textContent = phaseName;
+  elements.timerDisplay.setAttribute("aria-label", timer.completion
+    ? `${phaseName} complete`
+    : `${formatSpokenTime(timer.remainingSeconds)} remaining in ${phaseName.toLowerCase()}`);
+  elements.phaseBadge.textContent = timer.completion
+    ? `${phaseName} complete`
+    : phaseName;
   elements.progressRing.style.strokeDasharray = String(RING_CIRCUMFERENCE);
   elements.progressRing.style.strokeDashoffset = String(ringOffset);
+  elements.toggleButton.hidden = Boolean(timer.completion);
+  elements.completionActions.hidden = !timer.completion;
+  elements.retrySaveButton.hidden = !(
+    timer.completion?.phase === "study" && completionSaveState === "failed"
+  );
+
+  if (timer.completion) {
+    elements.timerCaption.textContent = `${phaseName} complete`;
+    elements.nextPhaseButton.textContent = timer.completion.phase === "study"
+      ? "Start a break"
+      : "Start studying";
+    elements.repeatPhaseButton.textContent = timer.completion.phase === "study"
+      ? "Study again"
+      : "Take another break";
+    return;
+  }
 
   if (timer.isRunning) {
     elements.timerCaption.textContent = timer.phase === "study"
@@ -104,72 +130,83 @@ function formatSpokenTime(totalSeconds) {
 }
 
 function startTimer() {
-  if (timer.isRunning) return;
+  if (!startTimerState(timer, Date.now())) return;
 
   prepareAudio();
-
-  if (timer.remainingSeconds <= 0) {
-    resetTimer();
-  }
-
-  timer.isRunning = true;
-  timer.hasStarted = true;
-  timer.endTime = Date.now() + timer.remainingSeconds * 1000;
-  timer.intervalId = window.setInterval(updateCountdown, 250);
+  startCountdownInterval();
   renderTimer();
 }
 
-function updateCountdown() {
-  const secondsLeft = Math.ceil((timer.endTime - Date.now()) / 1000);
-  if (secondsLeft <= 0) {
-    timer.remainingSeconds = 0;
-    finishPhase();
-    return;
+function startCountdownInterval() {
+  if (timer.intervalId !== null) {
+    window.clearInterval(timer.intervalId);
   }
-  timer.remainingSeconds = secondsLeft;
+  timer.intervalId = window.setInterval(updateCountdown, 250);
+}
+
+function updateCountdown() {
+  const completion = advanceTimer(timer, Date.now());
+  if (completion) {
+    window.clearInterval(timer.intervalId);
+    timer.intervalId = null;
+    completePhase(completion);
+  }
   renderTimer();
 }
 
 function pauseTimer() {
   if (!timer.isRunning) return;
+  const completion = pauseTimerState(timer, Date.now());
   window.clearInterval(timer.intervalId);
   timer.intervalId = null;
-  timer.isRunning = false;
-  timer.remainingSeconds = Math.max(0, Math.ceil((timer.endTime - Date.now()) / 1000));
+  if (completion) completePhase(completion);
   renderTimer();
 }
 
 function resetTimer() {
-  window.clearInterval(timer.intervalId);
-  timer.intervalId = null;
-  timer.isRunning = false;
-  timer.hasStarted = false;
-  timer.phase = "study";
-  timer.phaseLengthSeconds = settings.studyMinutes * 60;
-  timer.remainingSeconds = timer.phaseLengthSeconds;
-  timer.endTime = null;
+  if (timer.intervalId !== null) {
+    window.clearInterval(timer.intervalId);
+    timer.intervalId = null;
+  }
+  resetTimerState(timer, settings.studyMinutes, settings.breakMinutes);
+  completionSaveState = "idle";
+  elements.timerNote.textContent = getStudyBreakMessage();
   renderTimer();
 }
 
-function finishPhase() {
-  window.clearInterval(timer.intervalId);
-  timer.intervalId = null;
-  timer.isRunning = false;
+function completePhase(completion) {
   playNotification();
-
-  if (timer.phase === "study") {
-    saveCompletedSession();
-    timer.phase = "break";
-    timer.phaseLengthSeconds = settings.breakMinutes * 60;
+  if (completion.phase === "study") {
+    completionSaveState = "saving";
+    elements.timerNote.textContent = "Study session complete. Saving your session...";
+    if (submissionGuard.begin(completion)) saveCompletedSession(completion);
   } else {
-    timer.phase = "study";
-    timer.phaseLengthSeconds = settings.studyMinutes * 60;
+    elements.timerNote.textContent = "Break complete. Choose what you would like to do next.";
   }
-
-  timer.remainingSeconds = timer.phaseLengthSeconds;
-  timer.hasStarted = true;
   renderTimer();
-  startTimer();
+}
+
+function getStudyBreakMessage() {
+  return `A study session is followed by a ${settings.breakMinutes}-minute break.`;
+}
+
+function retrySaveCompletedSession() {
+  const completion = timer.completion;
+  if (!completion || completion.phase !== "study" || completionSaveState !== "failed") return;
+  completionSaveState = "saving";
+  elements.timerNote.textContent = "Study session complete. Saving your session...";
+  renderTimer();
+  if (submissionGuard.begin(completion)) saveCompletedSession(completion);
+}
+
+function continueWithPhase(phase) {
+  if (!startNextPhase(timer, phase, Date.now())) return;
+  elements.timerNote.textContent = phase === "study"
+    ? "Study session started. Stay with this task."
+    : "Break started. Take a moment to recharge.";
+  prepareAudio();
+  startCountdownInterval();
+  renderTimer();
 }
 
 function getLocalDateKey() {
@@ -191,25 +228,30 @@ async function loadStats() {
     if (!response.ok) throw new Error("Could not load session totals.");
     stats = await response.json();
     renderStats();
-    elements.statsMessage.textContent = "Your totals are saved on this device.";
+    elements.statsMessage.textContent = "Your totals are stored in a file on the app server.";
   } catch (error) {
     elements.statsMessage.textContent = "Could not load totals. Check that the app is running.";
   }
 }
 
-async function saveCompletedSession() {
+async function saveCompletedSession(completion) {
   try {
-    const response = await fetch("/api/sessions", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ date: getLocalDateKey() })
-    });
-    if (!response.ok) throw new Error("Could not save the completed session.");
-    stats = await response.json();
+    stats = await postCompletedSession(getLocalDateKey());
+    submissionGuard.finish(completion, true);
+    if (timer.completion?.id === completion.id) completionSaveState = "saved";
     renderStats();
     elements.statsMessage.textContent = "Completed session saved.";
+    if (timer.completion?.id === completion.id) {
+      elements.timerNote.textContent = "Study session complete and saved. Choose what you would like to do next.";
+    }
   } catch (error) {
+    submissionGuard.finish(completion, false);
+    if (timer.completion?.id === completion.id) completionSaveState = "failed";
     elements.statsMessage.textContent = "This session finished, but its total could not be saved.";
+    if (timer.completion?.id === completion.id) {
+      elements.timerNote.textContent = "Study session complete, but it could not be saved. Choose Retry saving or continue.";
+    }
+    renderTimer();
   }
 }
 
@@ -296,9 +338,17 @@ function initialize() {
     else startTimer();
   });
   elements.resetButton.addEventListener("click", resetTimer);
+  elements.nextPhaseButton.addEventListener("click", () => {
+    continueWithPhase(timer.completion?.phase === "study" ? "break" : "study");
+  });
+  elements.repeatPhaseButton.addEventListener("click", () => {
+    continueWithPhase(timer.completion?.phase === "study" ? "study" : "break");
+  });
+  elements.retrySaveButton.addEventListener("click", retrySaveCompletedSession);
   elements.soundButton.addEventListener("click", toggleSound);
   elements.settingsForm.addEventListener("submit", saveSettings);
 
+  elements.timerNote.textContent = getStudyBreakMessage();
   renderTimer();
   renderSoundButton();
   renderStats();

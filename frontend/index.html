@@ -7,6 +7,8 @@
   <meta name="description" content="A simple timer for focused study sessions and short breaks.">
   <title>Study Timer</title>
   <link rel="stylesheet" href="/styles.css">
+  <script src="/timer-core.js" defer></script>
+  <script src="/session-api.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
@@ -54,7 +56,12 @@
             <button class="button button-primary" id="toggleButton" type="button">Start session</button>
             <button class="button button-secondary" id="resetButton" type="button">Reset</button>
           </div>
-          <p class="timer-note" id="timerNote">A study session is followed by a five-minute break.</p>
+          <div class="timer-controls completion-actions" id="completionActions" hidden>
+            <button class="button button-primary" id="nextPhaseButton" type="button"></button>
+            <button class="button button-secondary" id="repeatPhaseButton" type="button"></button>
+            <button class="button button-secondary retry-save" id="retrySaveButton" type="button" hidden>Retry saving</button>
+          </div>
+          <p class="timer-note" id="timerNote" role="status" aria-live="polite">A study session is followed by a 5-minute break.</p>
         </section>
 
         <aside class="side-column" aria-label="Session details and timer settings">
@@ -76,7 +83,7 @@
                 <span class="stat-label">Today</span>
               </div>
             </div>
-            <p class="stats-message" id="statsMessage" role="status">Your totals are saved on this device.</p>
+            <p class="stats-message" id="statsMessage" role="status">Your totals are stored in a file on the app server.</p>
           </section>
 
           <section class="settings-card" aria-labelledby="settings-heading">

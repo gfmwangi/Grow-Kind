@@ -261,6 +261,27 @@ body[data-phase="break"] .progress-ring-value {
   width: 100%;
 }
 
+.completion-actions {
+  flex-wrap: wrap;
+}
+
+.completion-actions[hidden] {
+  display: none;
+}
+
+.completion-actions .button {
+  min-width: 0;
+  flex: 1 1 120px;
+}
+
+.completion-actions .retry-save[hidden] {
+  display: none;
+}
+
+.completion-actions .retry-save:not([hidden]) {
+  flex: 1 1 100%;
+}
+
 .button {
   min-height: 44px;
   padding: 0 20px;
