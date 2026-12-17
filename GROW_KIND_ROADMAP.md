@@ -27,7 +27,7 @@ It is a planning document, not a statement that the listed features are already 
 
 ## 3. Current Baseline
 
-Grow Kind began as a study-timer application. The current codebase has a frontend built with HTML, CSS and JavaScript, and a Node.js/Express backend. The exact state and behaviour of the current implementation must be verified against the source code before individual features are labelled complete.
+Grow Kind currently has a React/Vite study-timer frontend and a Node.js/Express backend. The timer supports manual phase transitions and uses browser storage for preferences and server-side JSON storage for session totals. Later roadmap features remain planned until implemented and verified.
 
 The initial development priority is to understand, stabilise, test, and document this foundation.
 
@@ -263,10 +263,10 @@ Technology choices should support the product's needs without creating avoidable
 
 | Area | Current or starting point | Proposed direction |
 |---|---|---|
-| Frontend | HTML, CSS, JavaScript | Evaluate React and TypeScript as interface complexity grows |
+| Frontend | React, JavaScript, CSS and Vite | Continue with React; TypeScript is out of scope |
 | Backend | Node.js and Express | Continue with Express initially; evaluate a modular structure and NestJS only if justified |
-| Data storage | Existing implementation requires source verification | Evaluate PostgreSQL for structured multi-user data |
-| Data access | Existing approach requires source verification | Evaluate Prisma or Drizzle after a focused comparison |
+| Data storage | Server-side JSON file for aggregate session totals | PostgreSQL is approved when relational persistence is required |
+| Data access | Express file access for aggregate totals | Prisma is the intended ORM for future relational storage |
 | Testing | Current coverage requires verification | Add suitable unit, integration, and end-to-end testing |
 | CI | Requires verification | GitHub Actions for automated checks |
 | Packaging and environments | Requires verification | Consider Docker for consistent environments |

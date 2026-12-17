@@ -7,7 +7,7 @@
 **Repository Name:** Grow-Kind
 **Product Direction:** Personal Study OS
 **Version:** 1.0
-**Status:** Initial Product Specification — implementation details pending source-code verification
+**Status:** Initial Product Specification — current implementation summary reviewed for Phase 2
 
 
 ---
@@ -158,13 +158,7 @@ The system will be developed progressively. The scope is divided into current im
 
 ## 5.1 Initial System Scope
 
-The initial application is a study timer with supporting productivity functionality.
-
-Its existing implementation must be verified against the source code before individual features are classified as fully implemented.
-
-The initial technical foundation is understood to include a browser-based frontend, HTML, CSS and JavaScript, a Node.js and Express backend, JSON-based server-side storage, and browser-side local storage for applicable settings or state.
-
-The exact responsibilities of each storage mechanism, available API endpoints and implemented timer behaviours will be documented after source-code inspection.
+The current application is a study timer with configurable study and break durations, manual phase transitions, sound controls, and completed-session totals. The frontend uses React and Vite. Node.js and Express provide the backend and serve the production frontend build. Timer preferences remain in browser local storage, while session totals remain in a server-side JSON file.
 
 ## 5.2 Planned System Scope
 
@@ -459,7 +453,7 @@ The initial project foundation is understood to use the following technologies. 
 
 | Area | Technology |
 |---|---|
-| Frontend | HTML, CSS and JavaScript |
+| Frontend | React, JavaScript, CSS and Vite |
 | Runtime | Node.js |
 | Backend framework | Express.js |
 | Initial server-side storage | JSON files |
@@ -476,7 +470,7 @@ The technology stack may evolve as the system becomes more complex:
 4. Consider SQLite as an intermediate database where appropriate.
 5. Introduce PostgreSQL when multi-user functionality, cloud hosting and advanced data management justify it.
 6. Implement secure authentication and authorisation before introducing private multi-user data.
-7. Evaluate frontend framework adoption only when interface complexity justifies it.
+7. Use the implemented React/Vite frontend while keeping the application in JavaScript.
 8. Introduce CI/CD and improved deployment practices as the project matures.
 
 Technology changes should be based on actual requirements rather than adopting tools simply because they are popular.

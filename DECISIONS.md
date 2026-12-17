@@ -61,18 +61,33 @@ Use **PostgreSQL** as the database engine, with Prisma ORM managing schema model
 
 ## ADR-004: Use React for the frontend
 
-**Status:** Confirmed
+**Status:** Implemented
 
 ### Context
-The current frontend uses HTML, CSS, and browser JavaScript. As the application grows, a frontend framework and stronger type checking may improve maintainability.
+The existing frontend was a small HTML, CSS, and browser JavaScript application. React was selected to support a component-based interface while keeping the migration incremental.
 
 ### Decision
-Use **React** for the frontend. This is an approved technology direction; it is not yet integrated. TypeScript has not been approved as a requirement.
+Use **React** for the frontend, with **Vite** for development and production builds. Keep the frontend in JavaScript; TypeScript is out of scope.
 
 ### Consequences
-- The current HTML, CSS, and browser JavaScript frontend remains in place until a separately scoped migration.
-- Migrate incrementally and preserve working functionality.
-- Do not describe React as implemented until it is present in the codebase.
+- React components retain the current timer interface and behavior.
+- Vite outputs a production build that is served by Express.
+- The Express API and its JSON-file persistence remain unchanged.
+
+## ADR-010: Use Vite for frontend development and builds
+
+**Status:** Implemented
+
+### Context
+The React frontend needs a development server, module bundling, and a repeatable production build that can be served by the existing Express application.
+
+### Decision
+Use Vite to serve the frontend during development and build static production assets. Keep Express as the API server and production static-file server.
+
+### Consequences
+- Vite proxies `/api` requests to the local Express server during frontend development.
+- Production assets are generated in `frontend/dist` and served by Express.
+- React and Vite do not change the existing REST API contract.
 
 ## ADR-005: Keep the existing backend framework unless change is justified
 
@@ -132,17 +147,16 @@ Completed feature branches should be reviewed and merged into `develop`. Stable 
 **Status:** Confirmed
 
 ### Context
-The current timer automatically changes to the next study or break phase and starts it. The product specification requires learners to control phase transitions.
+Before Phase 1, the timer automatically changed to the next study or break phase and started it. The product specification requires learners to control phase transitions.
 
 ### Decision
 When a study or break timer reaches zero, stop the timer, identify the completed phase, and wait for the learner to choose what happens next. Do not automatically start another phase.
 
-This is an approved product decision for future implementation. It is intentionally **not implemented in Phase 0**; the current automatic transition behavior remains unchanged until Phase 1.
+This decision was implemented in Phase 1. When a study or break phase reaches zero, it stops and identifies the completed phase. The learner chooses what happens next; the next phase does not start automatically.
 
 ### Consequences
-- Phase 1 must implement and test completion state and learner-controlled transitions.
-- Phase 0 tests and documentation must describe the current automatic behavior accurately.
-- Do not mistake the current behavior for the approved target behavior.
+- Phase 1 implemented and tested completion state and learner-controlled transitions.
+- Preserve manual transitions in subsequent timer development.
 
 ## ADR-009: Preserve the current backend runtime and database direction
 

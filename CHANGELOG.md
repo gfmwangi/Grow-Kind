@@ -17,7 +17,7 @@ Grow Kind is under active development. Until the first formal release, entries a
 ### Added
 - Project documentation for the product specification, vision, roadmap, architecture, and architecture decisions.
 - A study timer with configurable study and break durations.
-- Automatic transitions between study and break phases.
+- Manual transitions between completed study and break phases.
 - A completed-session counter.
 - A short notification sound when a timer phase ends.
 - Browser-based preferences for timer durations and sound settings.
@@ -27,6 +27,8 @@ Grow Kind is under active development. Until the first formal release, entries a
 ### Changed
 - Established **Grow Kind** as the product name while retaining the existing GitHub repository name `Grow-Kind`.
 - Established the Git workflow using focused feature branches, `develop` for integration, and `main` for stable releases.
+- Migrated the frontend to React and Vite while retaining Express for the existing JSON API and production static-file delivery.
+- The timer waits for the learner to choose the next phase after a countdown completes.
 
 ### Notes
 - This is a development-stage changelog, not a declaration that Grow Kind has reached its first production release.
