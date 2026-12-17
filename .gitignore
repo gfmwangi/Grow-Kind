@@ -3,3 +3,9 @@ frontend/dist/
 backend/data/sessions.json
 npm-debug.log*
 .DS_Store
+
+/generated/prisma
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
