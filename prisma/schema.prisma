@@ -1,0 +1,48 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum StudySessionStatus {
+  IN_PROGRESS
+  COMPLETED
+  ABANDONED
+}
+
+model StudySession {
+  id                                  String             @id @default(uuid()) @db.Uuid
+  startedAt                           DateTime           @default(now()) @db.Timestamptz(3)
+  endedAt                             DateTime?          @db.Timestamptz(3)
+  plannedDurationSeconds              Int
+  actualDurationSeconds               Int                @default(0)
+  activeDurationRemainderMilliseconds Int                @default(0)
+  activeSegmentStartedAt              DateTime?          @db.Timestamptz(3)
+  status                              StudySessionStatus @default(IN_PROGRESS)
+  completedOn                         DateTime?          @db.Date
+  version                             Int                @default(0)
+  checkpointSequence                  Int                @default(0)
+  createdAt                           DateTime           @default(now()) @db.Timestamptz(3)
+  updatedAt                           DateTime           @updatedAt @db.Timestamptz(3)
+
+  checkpoints StudySessionCheckpoint[]
+
+  @@index([status, startedAt])
+  @@index([status, completedOn])
+}
+
+model StudySessionCheckpoint {
+  operationId         String   @id @db.Uuid
+  sessionId           String   @db.Uuid
+  sequence            Int
+  accruedMilliseconds Int
+  checkpointAt        DateTime @db.Timestamptz(3)
+  resultingVersion    Int
+
+  session StudySession @relation(fields: [sessionId], references: [id], onDelete: Restrict)
+
+  @@unique([sessionId, sequence])
+}
