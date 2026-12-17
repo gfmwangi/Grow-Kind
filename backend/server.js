@@ -5,7 +5,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const port = Number(process.env.PORT) || 3000;
-const frontendDirectory = path.join(__dirname, "..", "frontend");
+const frontendDirectory = path.join(__dirname, "..", "frontend", "dist");
 const defaultDataFile = path.join(__dirname, "data", "sessions.json");
 
 function createApp(options = {}) {

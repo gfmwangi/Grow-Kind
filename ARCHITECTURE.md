@@ -39,7 +39,7 @@ The architecture should follow these principles:
 
 ### 3.1 Current architecture style
 
-The current application is a small, single Node.js/Express application. Express serves the static frontend and exposes the backend API from the same server.
+The current application is a small React/Vite frontend and a Node.js/Express backend. In production, Express serves Vite's static build and exposes the existing JSON API from the same server. During development, Vite serves the frontend and proxies `/api` requests to Express.
 
 ```text
 Learner's browser
@@ -60,7 +60,7 @@ Node.js process
           |                     |
           | API responses       | Static files
           v                     v
-   Session statistics      HTML / CSS / JS
+   Session statistics      React / CSS / JS
           |
           v
  backend/data/sessions.json
@@ -79,13 +79,15 @@ The diagram represents the implementation described by the current source files.
 
 | Area | Current implementation |
 |---|---|
-| Frontend markup | HTML |
+| Frontend UI | React components and JSX |
 | Styling | CSS |
-| Frontend programming | Browser JavaScript |
+| Frontend programming | JavaScript |
+| Frontend build | Vite |
 | Backend runtime | Node.js |
 | Backend framework | Express |
 | HTTP communication | Fetch API and JSON |
-| Static file delivery | Express static middleware |
+| Production static delivery | Express serves `frontend/dist` |
+| Development frontend | Vite dev server with an `/api` proxy |
 | Timer scheduling | Browser `setInterval` and timestamp-based countdown |
 | Browser preferences | `localStorage` |
 | Notification sound | Web Audio API |
@@ -105,9 +107,16 @@ Grow-Kind/
 │   │   └── .gitkeep
 │   └── server.js
 ├── frontend/
-│   ├── app.js
+│   ├── src/
+│   │   ├── components/
+│   │   ├── App.jsx
+│   │   └── main.jsx
+│   ├── test/
 │   ├── index.html
-│   └── styles.css
+│   ├── session-api.js
+│   ├── styles.css
+│   └── timer-core.js
+├── vite.config.js
 ├── .gitignore
 ├── package.json
 ├── package-lock.json
@@ -118,11 +127,11 @@ The `backend/data/sessions.json` file is created by the backend when it is first
 
 ## 4. Current frontend architecture
 
-The frontend is a browser-based application made with HTML, CSS, and JavaScript. It is not currently a React application.
+The frontend is a JavaScript React application built by Vite. It retains the existing CSS and keeps timer state transitions and API request helpers in framework-independent modules.
 
 ### 4.1 HTML structure
 
-`frontend/index.html` provides the page structure and semantic sections:
+`frontend/index.html` is Vite's HTML entry point and mounts the React application. The UI is divided into:
 
 - A header containing the current product label.
 - An introductory section and sound control.
@@ -131,15 +140,15 @@ The frontend is a browser-based application made with HTML, CSS, and JavaScript.
 - A settings form for study and break durations.
 - A footer.
 
-The page loads `styles.css` and loads `app.js` with the `defer` attribute.
+The entry point is `frontend/src/main.jsx`, which mounts `App.jsx`.
 
 ### 4.2 JavaScript responsibilities
 
-`frontend/app.js` currently manages:
+`frontend/src/App.jsx` coordinates:
 
 - Timer state, including the active phase, remaining seconds, phase length, running state, and end timestamp.
 - Starting, pausing, resetting, and completing timer phases.
-- Automatically moving between study and break phases.
+- Waiting for learner-selected manual transitions between study and break phases.
 - Rendering the countdown, phase label, progress ring, and button labels.
 - Loading and validating saved timer settings.
 - Saving study and break durations in browser Local Storage.
@@ -149,7 +158,7 @@ The page loads `styles.css` and loads `app.js` with the `defer` attribute.
 - Sending a completed study session to the backend.
 - Rendering the all-time and daily session totals.
 
-The countdown uses an end timestamp and recalculates the remaining time. The interval triggers display updates; it is not the sole source of elapsed-time measurement.
+`TimerCard.jsx`, `StatsCard.jsx`, and `SettingsCard.jsx` render the timer, progress totals, and settings. The countdown uses an end timestamp and recalculates remaining time; its interval triggers display updates but is not the sole source of elapsed-time measurement. `timer-core.js` retains the tested timer state transitions and duplicate-submission guard. `session-api.js` keeps the existing POST request format.
 
 ### 4.3 Browser storage
 
@@ -164,7 +173,7 @@ These values are stored in the learner's browser. They are not currently synchro
 
 ### 4.4 Styling and responsive behaviour
 
-`frontend/styles.css` contains the application's visual system and layout rules. It defines shared CSS variables, typography, colours, cards, controls, timer visuals, and responsive breakpoints.
+`frontend/styles.css` contains the application's existing visual system and layout rules, including shared CSS variables, typography, colours, cards, controls, timer visuals, and responsive breakpoints.
 
 The current CSS includes:
 
@@ -185,7 +194,7 @@ The current CSS includes:
 - Reading session statistics.
 - Recording completed study sessions.
 - Creating and reading the JSON statistics file.
-- Serving the frontend's static files.
+- Serving the production frontend files generated in `frontend/dist` by Vite.
 - Returning API-specific and page-level not-found responses.
 
 The server uses the `PORT` environment variable when provided and otherwise listens on port `3000`. It binds to `0.0.0.0`.
@@ -249,22 +258,24 @@ The backend creates the data directory and initial file if they do not exist.
 
 The current frontend displays a message if the save fails. The timer phase can finish even if the request to save the session does not succeed.
 
-## 6. Confirmed future technology decisions
+## 6. Confirmed technology decisions
 
-The following choices have been explicitly selected for the future system:
+The following choices have been selected. Some apply to the current implementation; others are approved for future work.
 
 | Area | Confirmed direction | Notes |
 |---|---|---|
+| Frontend | React and Vite | Implemented in JavaScript; TypeScript is not in use. |
 | Backend runtime | Node.js | Node.js will remain the backend runtime as the platform expands. |
+| Relational database | PostgreSQL | Approved for future relational storage; not yet integrated. |
 | Database access and management | Prisma ORM | Prisma will be used to define and manage application data access, models, and migrations. |
 
-Prisma is an ORM, not a database engine. A database product must be selected separately. The relational database choice is recorded as a decision still to be confirmed in Section 7.
+PostgreSQL and Prisma are approved future technologies, not part of the current runtime. The backend continues to use JSON-file storage for aggregate session totals.
 
 The existing Express backend can remain in place while the application is small. A framework change is not required merely because the platform is growing.
 
 ## 7. Proposed target architecture and technology options
 
-This section records the intended direction and candidates to evaluate. Unless marked as confirmed in Section 6, these are not final technology commitments.
+This section records the target architecture and candidates for technologies that have not been selected. Decisions in Section 6 are confirmed but may still be future work.
 
 ### 7.1 Target high-level architecture
 
@@ -309,11 +320,7 @@ The diagram is conceptual. It does not imply that these modules or services alre
 
 ### 7.2 Frontend direction
 
-**Candidate direction: React with TypeScript.**
-
-As the user interface gains more screens, forms, shared components, and complex state, React and TypeScript may provide a maintainable component model and stronger development-time checks.
-
-Adoption should be based on actual frontend complexity. The current HTML/CSS/JavaScript application remains the starting point until a migration is planned and approved.
+**Implemented frontend: React with JavaScript and Vite.** TypeScript is not part of the approved Phase 2 scope.
 
 ### 7.3 Backend direction
 
@@ -336,7 +343,7 @@ The current Express application can evolve into a modular monolith. Possible mod
 
 **ORM: Prisma — confirmed.**
 
-**Database engine: to be selected.** PostgreSQL is a strong candidate for evaluation because the planned platform is likely to contain related structured data, such as users, subjects, tasks, goals, sessions, and progress records. It is not recorded as a final decision until the project explicitly approves it.
+**Database engine: PostgreSQL approved for future relational storage, not implemented.** Prisma is the intended ORM for that future work. The current backend continues to store aggregate session totals in a JSON file.
 
 The future data model should consider:
 
@@ -363,7 +370,7 @@ The platform should build a layered testing approach:
 - **End-to-end tests:** important learner journeys through the application.
 - **Accessibility checks:** keyboard use, semantics, contrast, and assistive-technology support.
 
-Potential tools include Vitest or Jest for JavaScript/TypeScript tests and Playwright for browser end-to-end tests. Tool selection remains open until the testing setup is designed.
+Node's built-in test runner covers timer-core and Express API behavior. Vitest with jsdom and React Testing Library covers React component behavior. Browser end-to-end testing remains a possible later addition.
 
 ### 7.7 Delivery and infrastructure direction
 
@@ -430,7 +437,7 @@ The architecture is expected to evolve in stages.
 
 | Stage | Architectural focus |
 |---|---|
-| Current foundation | Single Node.js/Express application, browser frontend, JSON session statistics. |
+| Current foundation | React/Vite frontend, Node.js/Express application, JSON session statistics. |
 | Engineering foundation | Clear module boundaries, documented API contracts, automated tests, environment configuration, and reliable error handling. |
 | Structured persistence | Select a relational database, introduce Prisma, design migrations, and move session data safely. |
 | Multi-user foundation | Authentication, authorisation, user-owned data, privacy controls, and account lifecycle. |
@@ -457,8 +464,8 @@ Initial decisions to record include:
 
 1. Node.js as the backend runtime — confirmed.
 2. Prisma as the ORM — confirmed for future database-backed development.
-3. The relational database engine — pending selection.
-4. React and TypeScript — candidate frontend direction.
+3. PostgreSQL and Prisma — approved future direction; not integrated.
+4. React and Vite — implemented frontend; TypeScript is not in use.
 5. Express continuation versus a future framework change — to be evaluated.
 6. Modular monolith as the preferred initial growth architecture.
 
@@ -476,4 +483,4 @@ Keep the current implementation, accepted decisions, and future proposals clearl
 
 ---
 
-**Architecture summary:** Grow Kind starts as a browser-based study timer served by a Node.js/Express application. Its architecture will evolve incrementally toward a modular Personal Study OS. Node.js is the confirmed backend runtime and Prisma is the confirmed ORM direction. The database engine and other future technologies will be selected and documented as their requirements become clear.
+**Architecture summary:** Grow Kind currently has a React/Vite study timer served in production by Node.js/Express. The Express API and JSON-file session storage remain in place. The architecture will evolve incrementally toward a modular Personal Study OS. PostgreSQL and Prisma remain future technologies and are not integrated.

@@ -10,6 +10,7 @@ The project currently begins with a simple study timer. Over time, Grow Kind is 
 
 - Starts with a 25-minute study period and a 5-minute break.
 - Lets users choose different study and break durations.
+- Stops at the end of each phase and waits for the learner to choose what happens next.
 - Plays a short sound when a timer phase ends.
 - Counts completed study sessions.
 - Saves timer lengths and the sound preference in the browser.
@@ -20,11 +21,11 @@ The project currently begins with a simple study timer. Over time, Grow Kind is 
 
 The current application uses:
 
-- **Frontend:** HTML, CSS, and browser JavaScript.
+- **Frontend:** React, JavaScript, and CSS, built with Vite.
 - **Backend:** Node.js and Express.
 - **Data storage:** Browser storage for timer preferences and a JSON file for completed-session totals.
 
-The backend also serves the frontend, so the application can be run through one local server.
+Express serves the Vite production build and the existing JSON API. During development, Vite serves the React frontend and proxies `/api` requests to Express.
 
 ## Project structure
 
@@ -33,11 +34,20 @@ Grow-Kind/
 ├── backend/
 │   ├── data/
 │   │   └── .gitkeep
+│   ├── test/
+│   │   └── server.test.js
 │   └── server.js
 ├── frontend/
-│   ├── app.js
+│   ├── src/
+│   │   ├── components/
+│   │   ├── App.jsx
+│   │   └── main.jsx
+│   ├── test/
+│   ├── styles.css
 │   ├── index.html
-│   └── styles.css
+│   ├── session-api.js
+│   └── timer-core.js
+├── vite.config.js
 ├── .gitignore
 ├── package.json
 ├── package-lock.json
@@ -50,7 +60,7 @@ The `backend/data/sessions.json` file is created when the backend first starts. 
 
 ### Requirements
 
-- [Node.js](https://nodejs.org/) version 20 or later.
+- [Node.js](https://nodejs.org/) version 20.19 or later.
 - Git (if you are cloning the repository).
 
 ### Clone the repository
@@ -71,6 +81,7 @@ npm install
 ### Start the application
 
 ```bash
+npm run build
 npm start
 ```
 
@@ -81,6 +92,31 @@ http://localhost:3000
 ```
 
 Keep the terminal running while you use the timer. To stop the server, press `Ctrl+C` in the terminal.
+
+### Develop the frontend
+
+Run the backend in one terminal:
+
+```bash
+npm run dev
+```
+
+Run Vite in a second terminal:
+
+```bash
+npm run dev:frontend
+```
+
+Open `http://localhost:5173`. Vite proxies API requests to the Express server on port 3000.
+
+### Build and test
+
+```bash
+npm run build
+npm test
+```
+
+`npm test` builds the production frontend, runs the Node.js backend/core tests, and runs the React tests.
 
 ### Check the backend
 

@@ -41,6 +41,25 @@ test("health endpoint reports that the API is responding", async () => {
   assert.deepEqual(body, { status: "ok" });
 });
 
+test("Express serves the production Vite frontend", async () => {
+  const response = await fetch(`${baseUrl}/`);
+  const html = await response.text();
+  assert.equal(response.status, 200);
+  assert.match(html, /<div id="root"><\/div>/);
+
+  const scriptPath = html.match(/src="([^"]+\.js)"/)?.[1];
+  assert.ok(scriptPath, "built HTML should include a JavaScript bundle");
+  const scriptResponse = await fetch(`${baseUrl}${scriptPath}`);
+  assert.equal(scriptResponse.status, 200);
+  assert.match(await scriptResponse.text(), /Study session complete/);
+
+  const stylesheetPath = html.match(/href="([^"]+\.css)"/)?.[1];
+  assert.ok(stylesheetPath, "built HTML should include a stylesheet bundle");
+  const stylesheetResponse = await fetch(`${baseUrl}${stylesheetPath}`);
+  assert.equal(stylesheetResponse.status, 200);
+  assert.match(await stylesheetResponse.text(), /\.timer-card/);
+});
+
 test("statistics start at zero for a valid date", async () => {
   const { response, body } = await getJson("/api/stats?date=2026-12-17");
   assert.equal(response.status, 200);

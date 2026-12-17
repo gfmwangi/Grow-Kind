@@ -4,9 +4,8 @@
   const sessionApi = createApi();
   if (typeof module === "object" && module.exports) {
     module.exports = sessionApi;
-  } else {
-    root.GrowKindSessionApi = sessionApi;
   }
+  root.GrowKindSessionApi = sessionApi;
 })(globalThis, function createSessionApi() {
   async function postCompletedSession(date, fetchImpl = globalThis.fetch) {
     const response = await fetchImpl("/api/sessions", {

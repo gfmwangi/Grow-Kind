@@ -4,9 +4,8 @@
   const timerCore = createCore();
   if (typeof module === "object" && module.exports) {
     module.exports = timerCore;
-  } else {
-    root.GrowKindTimer = timerCore;
   }
+  root.GrowKindTimer = timerCore;
 })(globalThis, function createTimerCore() {
   function createTimerState({ studyMinutes, breakMinutes }) {
     return {
