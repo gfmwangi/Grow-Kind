@@ -59,30 +59,30 @@ Use **PostgreSQL** as the database engine, with Prisma ORM managing schema model
 - Database hosting, backup arrangements, and deployment configuration will be selected and documented before production use.
 - Database schemas and changes should be managed through reviewed Prisma migrations.
 
-## ADR-004: Choose the future frontend framework
+## ADR-004: Use React for the frontend
 
-**Status:** Proposed
+**Status:** Confirmed
 
 ### Context
 The current frontend uses HTML, CSS, and browser JavaScript. As the application grows, a frontend framework and stronger type checking may improve maintainability.
 
 ### Decision
-Evaluate **React with TypeScript** as a possible future frontend direction. Neither has been confirmed as a required migration.
+Use **React** for the frontend. This is an approved technology direction; it is not yet integrated. TypeScript has not been approved as a requirement.
 
 ### Consequences
-- Continue to maintain the existing frontend until a migration is justified.
-- Assess the complexity, learning requirements, accessibility, maintainability, and testing benefits before adopting a framework.
-- Avoid rewriting working features solely to introduce a new technology.
+- The current HTML, CSS, and browser JavaScript frontend remains in place until a separately scoped migration.
+- Migrate incrementally and preserve working functionality.
+- Do not describe React as implemented until it is present in the codebase.
 
 ## ADR-005: Keep the existing backend framework unless change is justified
 
-**Status:** Proposed
+**Status:** Confirmed direction
 
 ### Context
 The current backend uses Express. A different framework, such as NestJS, could be considered if the application becomes more complex.
 
 ### Decision
-Continue with the existing Express foundation for now. Re-evaluate the framework only when clear project needs justify a change. NestJS is an option to evaluate, not a confirmed choice.
+Keep **Express** as the current backend framework. Re-evaluate only if clear project needs justify a change. NestJS is an option to evaluate, not a confirmed choice.
 
 ### Consequences
 - Avoid an unnecessary backend rewrite.
@@ -126,6 +126,43 @@ Completed feature branches should be reviewed and merged into `develop`. Stable 
 - Keep feature branches focused on a specific task.
 - Review changes before merging them into `develop`.
 - Keep documentation and implementation changes aligned with the actual state of the project.
+
+## ADR-008: Require manual timer phase transitions
+
+**Status:** Confirmed
+
+### Context
+The current timer automatically changes to the next study or break phase and starts it. The product specification requires learners to control phase transitions.
+
+### Decision
+When a study or break timer reaches zero, stop the timer, identify the completed phase, and wait for the learner to choose what happens next. Do not automatically start another phase.
+
+This is an approved product decision for future implementation. It is intentionally **not implemented in Phase 0**; the current automatic transition behavior remains unchanged until Phase 1.
+
+### Consequences
+- Phase 1 must implement and test completion state and learner-controlled transitions.
+- Phase 0 tests and documentation must describe the current automatic behavior accurately.
+- Do not mistake the current behavior for the approved target behavior.
+
+## ADR-009: Preserve the current backend runtime and database direction
+
+**Status:** Confirmed
+
+### Context
+Grow Kind needs a stable technology direction while the current single-user timer is prepared for incremental development.
+
+### Decision
+- Use **Node.js** as the backend runtime.
+- Keep **Express** as the current backend framework unless a concrete need justifies reconsidering it.
+- Use **PostgreSQL** as the approved relational database direction when persistent relational storage is required.
+- Use **Prisma** as the intended ORM for that database-backed implementation.
+
+These are technology decisions, not claims about the current implementation. PostgreSQL and Prisma are not integrated; the backend currently uses Express and a JSON file.
+
+### Consequences
+- Avoid introducing PostgreSQL or Prisma before a relational data model and migration plan are needed.
+- Preserve the Express API while the project incrementally establishes its baseline.
+- Review database schema and migration plans before moving existing session totals.
 
 ## How to add a future decision
 
