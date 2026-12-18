@@ -2,13 +2,14 @@
 
 const express = require("express");
 const { StudySessionError, isUuid } = require("./service");
+const { rangeFromQuery } = require("../statistics/service");
 
-function createStudySessionRouter(getService) {
+function createStudySessionRouter(getService, getStatisticsService = getService) {
   const router = express.Router();
 
-  function serviceFor(request, response, next, action) {
+  function serviceFor(request, response, next, action, getActionService = getService) {
     Promise.resolve()
-      .then(() => action(getService()))
+      .then(() => action(getActionService()))
       .then(({ status = 200, body }) => response.status(status).json(body))
       .catch((error) => {
         if (error instanceof StudySessionError) {
@@ -38,6 +39,27 @@ function createStudySessionRouter(getService) {
     }
     return body.expectedVersion;
   }
+
+  router.get("/statistics", (request, response, next) => serviceFor(request, response, next, async (statistics) => {
+    const range = rangeFromQuery(request.query);
+    if (range?.error) return { status: 400, body: { error: range.error, code: "VALIDATION_ERROR" } };
+    const result = await statistics.getStatistics(range || {});
+    return { body: result };
+  }, getStatisticsService));
+
+  router.get("/history", (request, response, next) => serviceFor(request, response, next, async (statistics) => {
+    const range = rangeFromQuery(request.query);
+    if (range?.error) return { status: 400, body: { error: range.error, code: "VALIDATION_ERROR" } };
+    const parsedLimit = request.query.limit === undefined ? 20 : Number(request.query.limit);
+    if (!Number.isInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > 100) {
+      return { status: 400, body: { error: "limit must be an integer from 1 to 100.", code: "VALIDATION_ERROR" } };
+    }
+    const result = await statistics.getHistory({
+      ...(range || {}), limit: parsedLimit, cursor: request.query.cursor
+    });
+    if (result.error) return { status: 400, body: { error: result.error, code: "VALIDATION_ERROR" } };
+    return { body: result };
+  }, getStatisticsService));
 
   router.post("/", (request, response, next) => serviceFor(request, response, next, async (service) => {
     const { id, plannedDurationSeconds } = request.body || {};

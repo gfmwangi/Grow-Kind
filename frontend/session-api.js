@@ -69,6 +69,22 @@
     return requestJson("/api/study-sessions/current", { method: "GET" }, fetchImpl);
   }
 
+  function getStudyStatistics({ from, to } = {}, fetchImpl = globalThis.fetch) {
+    const params = new URLSearchParams();
+    if (from) params.set("from", from);
+    if (to) params.set("to", to);
+    const suffix = params.size ? `?${params}` : "";
+    return requestJson(`/api/study-sessions/statistics${suffix}`, { method: "GET" }, fetchImpl);
+  }
+
+  function getStudySessionHistory({ from, to, limit = 20, cursor } = {}, fetchImpl = globalThis.fetch) {
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (from) params.set("from", from);
+    if (to) params.set("to", to);
+    if (cursor) params.set("cursor", cursor);
+    return requestJson(`/api/study-sessions/history?${params}`, { method: "GET" }, fetchImpl);
+  }
+
   function startStudySession(id, plannedDurationSeconds, fetchImpl = globalThis.fetch) {
     return postJson("/api/study-sessions", { id, plannedDurationSeconds }, fetchImpl);
   }
@@ -97,6 +113,8 @@
     SessionApiError,
     postCompletedSession,
     getCurrentStudySession,
+    getStudyStatistics,
+    getStudySessionHistory,
     startStudySession,
     pauseStudySession,
     resumeStudySession,

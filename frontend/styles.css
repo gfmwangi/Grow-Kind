@@ -378,6 +378,66 @@ input:focus-visible {
   background: var(--line);
 }
 
+.actual-study-time {
+  margin: 12px 0 16px;
+}
+
+.actual-study-time .stat-number {
+  font-size: 23px;
+  letter-spacing: -0.05em;
+}
+
+.history-filter {
+  display: grid;
+  grid-template-columns: 1fr 1fr auto;
+  align-items: end;
+  gap: 8px;
+  margin: 16px 0;
+}
+
+.history-filter label {
+  display: grid;
+  gap: 5px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.history-filter input,
+.history-filter button,
+.history-card > button {
+  min-width: 0;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fff;
+  color: var(--ink);
+  font: inherit;
+  font-size: 11px;
+}
+
+.history-list {
+  display: grid;
+  gap: 8px;
+  margin: 0 0 14px;
+  padding: 0;
+  list-style: none;
+}
+
+.history-list li {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.history-error {
+  color: #9a392f;
+  font-size: 12px;
+}
+
 .stats-message,
 .settings-message {
   min-height: 15px;
@@ -500,7 +560,8 @@ input:focus-visible {
   }
 
   .stats-card,
-  .settings-card {
+  .settings-card,
+  .history-card {
     padding: 22px 20px 19px;
   }
 }

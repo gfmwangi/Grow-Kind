@@ -20,7 +20,18 @@ export default function StatsCard({ stats, message }) {
           <span className="stat-label">Today</span>
         </div>
       </div>
+      <div className="stat-item actual-study-time">
+        <span className="stat-number">{formatDuration(stats.actualStudyTimeMilliseconds || 0)}</span>
+        <span className="stat-label">Actual study time tracked since PostgreSQL cutover</span>
+      </div>
       <p className="stats-message" role="status">{message}</p>
     </section>
   );
+}
+
+function formatDuration(milliseconds) {
+  const totalMinutes = Math.floor(milliseconds / 60000);
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  return hours ? `${hours}h ${minutes}m` : `${minutes}m`;
 }

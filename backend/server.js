@@ -6,6 +6,7 @@ const path = require("node:path");
 const { disconnectPrismaClient, getPrismaClient } = require("./db/prisma-client");
 const { createStudySessionService } = require("./study-sessions/service");
 const { createStudySessionRouter } = require("./study-sessions/routes");
+const { createStatisticsService } = require("./statistics/service");
 
 const port = Number(process.env.PORT) || 3000;
 const frontendDirectory = path.join(__dirname, "..", "frontend", "dist");
@@ -15,6 +16,16 @@ function createApp(options = {}) {
   const app = express();
   const dataFile = options.dataFile || process.env.GROW_KIND_DATA_FILE || defaultDataFile;
   let studySessionService = options.studySessions || null;
+  let statisticsService = options.statistics || null;
+  const statisticsSource = options.statisticsSource || process.env.GROW_KIND_STATISTICS_SOURCE || "legacy";
+  if (!new Set(["legacy", "postgres"]).has(statisticsSource)) {
+    throw new Error("GROW_KIND_STATISTICS_SOURCE must be either legacy or postgres.");
+  }
+
+  function getStatisticsService() {
+    if (!statisticsService) statisticsService = createStatisticsService(options.prisma || getPrismaClient());
+    return statisticsService;
+  }
 
   app.disable("x-powered-by");
   app.use(express.json({ limit: "10kb" }));
@@ -33,7 +44,7 @@ function createApp(options = {}) {
       studySessionService = createStudySessionService(options.prisma || getPrismaClient());
     }
     return studySessionService;
-  }));
+  }, getStatisticsService));
 
   function prepareDataFile() {
     fs.mkdirSync(path.dirname(dataFile), { recursive: true });
@@ -90,6 +101,21 @@ function createApp(options = {}) {
       return response.status(400).json({ error: "Date must use YYYY-MM-DD format." });
     }
 
+    if (statisticsSource === "postgres") {
+      return Promise.resolve()
+        .then(() => getStatisticsService().getStatistics({ from: date, to: date }))
+        .then(stats => response.json({
+          totalSessions: stats.totalSessions,
+          todaySessions: stats.todaySessions,
+          actualStudyTimeMilliseconds: stats.actualStudyTimeMilliseconds,
+          actualStudyTimeSource: stats.actualStudyTimeSource,
+          historicalBaseline: stats.historicalBaseline
+        }))
+        .catch(error => {
+          console.error("Statistics request failed.", error?.code || error?.name || "unknown error");
+          return response.status(503).json({ error: "Statistics storage is unavailable.", code: "STORAGE_UNAVAILABLE" });
+        });
+    }
     try {
       const storedStats = readStats();
       const dailySessions = getDailySessions(storedStats);
@@ -103,6 +129,12 @@ function createApp(options = {}) {
   });
 
   app.post("/api/sessions", (request, response) => {
+    if (statisticsSource === "postgres") {
+      return response.status(410).json({
+        error: "This endpoint is retired. PostgreSQL-backed study sessions are the supported completion source.",
+        code: "ENDPOINT_RETIRED"
+      });
+    }
     const { date } = request.body || {};
     if (!isValidDateKey(date)) {
       return response.status(400).json({ error: "Date must use YYYY-MM-DD format." });

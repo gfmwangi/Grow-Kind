@@ -64,6 +64,7 @@ Request: `GET /api/stats?date=2026-12-17`
   ```json
   { "error": "Could not read session totals." }
   ```
+- `503 Service Unavailable` if `GROW_KIND_STATISTICS_SOURCE=postgres` is enabled but the baseline or PostgreSQL storage is unavailable.
 
 ### `POST /api/sessions`
 
@@ -108,6 +109,7 @@ The returned `todaySessions` is the updated count for the date in the request. T
   ```json
   { "error": "Could not save the completed session." }
   ```
+- `410 Gone` with code `ENDPOINT_RETIRED` when PostgreSQL statistics mode is enabled.
 
 ## Study-session lifecycle API
 
@@ -255,9 +257,66 @@ Abandons an unfinished session, for example when the learner resets or intention
 
 All lifecycle errors use JSON with an `error` message and a machine-readable `code`. Validation errors return `400`; missing sessions return `404`; invalid transitions, active-session conflicts, and stale versions or sequences return `409`; database or transaction failures return `503`. Storage failures do not expose credentials, SQL, or stack traces and do not report uncommitted changes as successful. Offline session synchronization is not supported.
 
+## Study-session statistics and history
+
+These read endpoints use PostgreSQL. Statistics require the legacy baseline to have been imported; history contains only individual PostgreSQL records and requires the Phase 3.5 migration. Neither endpoint creates historical session records.
+
+### `GET /api/study-sessions/statistics`
+
+Optional `from` and `to` query parameters must be supplied together as valid `YYYY-MM-DD` dates, with `from` no later than `to`. The inclusive range may not exceed 367 calendar days. Without a range, `daily` is empty and overall totals are returned.
+
+Request: `GET /api/study-sessions/statistics?from=2026-12-18&to=2026-12-18`
+
+```json
+{
+  "totalSessions": 12,
+  "todaySessions": 4,
+  "historicalBaseline": {
+    "totalSessions": 8,
+    "dailySessionsTotal": 7,
+    "discrepancy": 1,
+    "cutoverOn": "2026-12-18"
+  },
+  "postgresCompletedSessions": 4,
+  "actualStudyTimeMilliseconds": 5400000,
+  "actualStudyTimeSource": "completed_postgresql_sessions_only",
+  "daily": [
+    { "date": "2026-12-18", "completedSessions": 4, "actualStudyTimeMilliseconds": 5400000 }
+  ]
+}
+```
+
+`totalSessions` combines the preserved historical overall count with completed PostgreSQL session rows. Daily counts combine the date-keyed baseline and PostgreSQL rows for each date. Overall and daily legacy values remain independent; `discrepancy` reports their difference. Actual study time includes PostgreSQL completed sessions only and retains millisecond remainders. Legacy durations are unavailable. Abandoned and unfinished records are excluded. Invalid date ranges return `400`; an unavailable baseline or database returns `503`.
+
+### `GET /api/study-sessions/history`
+
+Returns completed PostgreSQL session records only, ordered by `completedOn`, `endedAt`, and ID in descending order. Optional `from` and `to` use the same inclusive validation as statistics. `limit` defaults to `20` and must be from `1` through `100`. Pass the returned `nextCursor` as `cursor` to retrieve the next page, keeping the same date filters for every page.
+
+Cursors contain the keyset position and normalized date filters, authenticated with HMAC-SHA256. The payload is encoded, not encrypted. The server verifies the signature with a timing-safe comparison before using its fields. Modified, malformed, unsupported-version, or filter-mismatched cursors return `400 Bad Request` with code `VALIDATION_ERROR`; they do not restart pagination from the first page.
+
+Configure `GROW_KIND_HISTORY_CURSOR_SECRET` with a secret containing at least 32 UTF-8 bytes. Keep the value private and use the same secret for all server processes that must accept one another's cursors. If it is unset, the process generates a cryptographically random in-memory key. With that fallback, cursors become invalid after a process restart and are not shared across processes.
+
+```json
+{
+  "items": [
+    {
+      "id": "11111111-1111-4111-8111-111111111111",
+      "completedOn": "2026-12-18",
+      "endedAt": "2026-12-18T11:00:00.000Z",
+      "plannedDurationSeconds": 1500,
+      "actualDurationSeconds": 1500,
+      "actualDurationMilliseconds": 1500725
+    }
+  ],
+  "nextCursor": null
+}
+```
+
+History does not include imported aggregates, abandoned sessions, or unfinished sessions. Invalid filters, limits, or cursors return `400` with code `VALIDATION_ERROR`.
+
 ## Statistics compatibility during transition
 
-`GET /api/stats` and `POST /api/sessions` retain their original JSON-file contract. They do not include or modify the new PostgreSQL study-session records. This deliberate separation avoids silently combining legacy aggregate counts with individual rows or counting one completion twice. A later, separately reviewed cutover must define how the two stores are reconciled.
+By default, `GET /api/stats` and `POST /api/sessions` retain their original JSON-file behavior. Set `GROW_KIND_STATISTICS_SOURCE=postgres` only after applying the Phase 3.5 migration and successfully importing the legacy baseline. In this mode, `GET /api/stats` keeps `totalSessions` and `todaySessions` and adds PostgreSQL duration/source and baseline details; `POST /api/sessions` returns `410 Gone` with code `ENDPOINT_RETIRED`. Do not dual-write completions. The checked-in default remains `legacy` until an explicit cutover.
 
 ## Other API paths
 
@@ -273,6 +332,8 @@ An unrecognized path under `/api` returns `404 Not Found`:
 
 Legacy aggregate totals used by `/api/stats` and `/api/sessions` are stored in a **server-side JSON file**, not in the browser. By default, the file is `backend/data/sessions.json`; the `GROW_KIND_DATA_FILE` environment variable can select another file. The backend creates the parent directory and initializes an empty totals file when needed. The file stores an overall total and counts grouped by date.
 
-Individual lifecycle records and checkpoint receipts are stored in PostgreSQL using Prisma 7 and the `pg` driver adapter, configured with `DATABASE_URL`. The existing JSON totals are not migrated or imported by this phase. The deployment-wide single unfinished session rule is enforced by a PostgreSQL partial unique index. There are no user accounts or per-user isolation.
+Individual lifecycle records and checkpoint receipts are stored in PostgreSQL using Prisma 7 and the `pg` driver adapter, configured with `DATABASE_URL`. Phase 3.5 prepares a migration and guarded import command for the JSON aggregate baseline. The migration is unapplied and the import has not been executed; the original JSON source remains untouched. The deployment-wide single unfinished session rule is enforced by a PostgreSQL partial unique index. There are no user accounts or per-user isolation.
+
+The import command is `npm run stats:import-legacy -- --confirm-target <database-name> --cutover-on YYYY-MM-DD`. It reads `GROW_KIND_DATA_FILE` when configured, otherwise the default JSON path. It is restricted to a loopback host, requires the explicit database name to match `DATABASE_URL`, and creates a checksum-verified backup before validation. Run it only after the migration is applied and the target database has been separately authorized. It does not delete or rewrite the source JSON file.
 
 The JSON aggregate store remains a simple single-file mechanism; it does not provide database transactions and is not designed for concurrent multi-instance writes. The lifecycle API uses database transactions, but the legacy statistics API continues to have those JSON-file limitations. `GET /api/health` confirms that the Express route responds; it does not check PostgreSQL availability.

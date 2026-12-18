@@ -15,6 +15,10 @@ Grow Kind is under active development. Until the first formal release, entries a
 ## [Unreleased]
 
 ### Added
+- PostgreSQL-backed aggregate statistics and deterministic completed-session history APIs, with historical counts kept separate from session duration and history.
+- A guarded legacy statistics backup, checksum, validation, and transactional import workflow. The migration is unapplied and import unexecuted pending separate authorization.
+- React progress details and date-filterable, paginated history for completed PostgreSQL study sessions.
+- Documentation for the explicit statistics cutover and dedicated import safeguards.
 - A Prisma-backed PostgreSQL API for starting, recovering, pausing, resuming, checkpointing, completing, and abandoning individual study sessions.
 - React timer integration with the PostgreSQL-backed study-session lifecycle API, including explicit recovery, server-confirmed completion, and retry reconciliation after uncertain network outcomes.
 - Automatic 15-second active-time checkpoints while a study session is running.
@@ -34,6 +38,8 @@ Grow Kind is under active development. Until the first formal release, entries a
 - File-based persistence for recorded study-session statistics.
 
 ### Changed
+- `GET /api/stats` remains legacy JSON-backed by default and supports an explicit PostgreSQL source; `POST /api/sessions` is retired only when that cutover is selected.
+- Overall session counts combine the preserved historical baseline with completed PostgreSQL sessions, while actual duration and history include PostgreSQL records only.
 - Documented the new lifecycle API while preserving the existing JSON-backed aggregate statistics endpoints and their response contract.
 - Connected the React study timer to the existing session lifecycle API without changing its request or response contract.
 - Updated the architecture documentation to describe the split between legacy JSON aggregates and Prisma-backed individual session records.

@@ -141,3 +141,58 @@ test("unknown API routes return a JSON 404", async () => {
   assert.equal(response.status, 404);
   assert.deepEqual(body, { error: "API route not found." });
 });
+
+test("PostgreSQL statistics mode preserves GET /api/stats shape and retires legacy writes", async () => {
+  const statistics = {
+    getStatistics: async ({ from, to } = {}) => ({
+      totalSessions: 12,
+      todaySessions: from === "2026-12-18" && to === "2026-12-18" ? 4 : undefined,
+      actualStudyTimeMilliseconds: 3600000,
+      actualStudyTimeSource: "completed_postgresql_sessions_only",
+      historicalBaseline: { totalSessions: 8, discrepancy: 1 }
+    }),
+    getHistory: async ({ limit, cursor }) => cursor
+      ? { error: "cursor is malformed." }
+      : { items: [], nextCursor: limit ? null : null }
+  };
+  const postgresServer = createApp({ statisticsSource: "postgres", statistics }).listen(0, "127.0.0.1");
+  await new Promise(resolve => postgresServer.once("listening", resolve));
+  const postgresBase = `http://127.0.0.1:${postgresServer.address().port}`;
+  try {
+    const statsResponse = await fetch(`${postgresBase}/api/stats?date=2026-12-18`);
+    assert.equal(statsResponse.status, 200);
+    assert.deepEqual(await statsResponse.json(), {
+      totalSessions: 12,
+      todaySessions: 4,
+      actualStudyTimeMilliseconds: 3600000,
+      actualStudyTimeSource: "completed_postgresql_sessions_only",
+      historicalBaseline: { totalSessions: 8, discrepancy: 1 }
+    });
+
+    const detailedStats = await fetch(`${postgresBase}/api/study-sessions/statistics?from=2026-12-18&to=2026-12-18`);
+    assert.equal(detailedStats.status, 200);
+    assert.equal((await detailedStats.json()).todaySessions, 4);
+    const history = await fetch(`${postgresBase}/api/study-sessions/history?limit=5`);
+    assert.equal(history.status, 200);
+    assert.deepEqual(await history.json(), { items: [], nextCursor: null });
+
+    const retired = await fetch(`${postgresBase}/api/sessions`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ date: "2026-12-18" })
+    });
+    assert.equal(retired.status, 410);
+    assert.equal((await retired.json()).code, "ENDPOINT_RETIRED");
+
+    const invalid = await fetch(`${postgresBase}/api/study-sessions/history?from=2026-02-30&to=2026-03-01`);
+    assert.equal(invalid.status, 400);
+    for (const query of ["limit=0", "limit=101", "from=2026-12-18", "from=2026-02-30&to=2026-03-01"]) {
+      const invalidHistory = await fetch(`${postgresBase}/api/study-sessions/history?${query}`);
+      assert.equal(invalidHistory.status, 400, query);
+      assert.equal((await invalidHistory.json()).code, "VALIDATION_ERROR", query);
+    }
+    const invalidCursor = await fetch(`${postgresBase}/api/study-sessions/history?cursor=modified`);
+    assert.equal(invalidCursor.status, 400);
+    assert.equal((await invalidCursor.json()).code, "VALIDATION_ERROR");
+  } finally {
+    await new Promise((resolve, reject) => postgresServer.close(error => error ? reject(error) : resolve()));
+  }
+});

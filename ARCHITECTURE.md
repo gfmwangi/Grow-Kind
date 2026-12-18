@@ -110,14 +110,22 @@ Grow-Kind/
 |   |-- data/                         # Runtime JSON aggregate data (ignored)
 |   |-- db/
 |   |   `-- prisma-client.js
+|   |-- statistics/
+|   |   |-- service.js                 # PostgreSQL aggregates and history pagination
+|   |   `-- legacy-import.js           # Backup, validation, and transactional import
+|   |-- scripts/
+|   |   `-- import-legacy-statistics.js # Explicit-target import command
 |   |-- integration/
+|   |   |-- statistics-postgres.js
 |   |   `-- study-sessions-postgres.js
 |   |-- study-sessions/
 |   |   |-- routes.js
 |   |   `-- service.js
 |   |-- test/
+|   |   |-- legacy-statistics-import.test.js
 |   |   |-- postgres-test-database.test.js
 |   |   |-- server.test.js
+|   |   |-- statistics.test.js
 |   |   `-- study-sessions.test.js
 |   |-- test-support/
 |   |   |-- memory-prisma.js
@@ -127,6 +135,7 @@ Grow-Kind/
 |   |-- src/
 |   |   |-- components/
 |   |   |   |-- SettingsCard.jsx
+|   |   |   |-- SessionHistoryCard.jsx
 |   |   |   |-- StatsCard.jsx
 |   |   |   `-- TimerCard.jsx
 |   |   |-- App.jsx
@@ -142,6 +151,8 @@ Grow-Kind/
 |   `-- timer-core.js
 |-- prisma/
 |   |-- migrations/
+|   |   |-- 20261218120000_legacy_statistics_baseline/
+|   |   |   `-- migration.sql
 |   |   |-- 20261217161142_init_study_sessions/
 |   |   |   `-- migration.sql
 |   |   `-- migration_lock.toml
@@ -193,7 +204,7 @@ The entry point is `frontend/src/main.jsx`, which mounts `App.jsx`.
 - Generating a notification sound through the Web Audio API.
 - Loading the current unfinished study session and offering explicit recovery choices.
 - Starting, pausing, resuming, checkpointing, completing, and abandoning individual study sessions through the PostgreSQL-backed lifecycle API.
-- Loading session totals from the legacy JSON-backed statistics API. PostgreSQL lifecycle completions are not included in those totals yet.
+- Loading combined counts and PostgreSQL-tracked study time from the new statistics API, plus completed PostgreSQL session history. The migration and baseline import must be in place for these views to load.
 - Rendering the all-time and daily session totals.
 
 `TimerCard.jsx`, `StatsCard.jsx`, and `SettingsCard.jsx` render the timer, progress totals, and settings. `use-study-session.js` coordinates lifecycle API requests, recovery, checkpoints, and reconciliation after uncertain mutation outcomes. A 15-second checkpoint schedule records active progress. The countdown uses an end timestamp for smooth display only; server-confirmed active duration and lifecycle status determine whether a study session is complete. `timer-core.js` retains the tested local timer transitions. `session-api.js` contains helpers for the existing REST contracts, including the legacy aggregate endpoint.
@@ -248,6 +259,8 @@ The Express `x-powered-by` header is disabled.
 | `GET` | `/api/health` | Returns `{ "status": "ok" }` when the server responds. |
 | `GET` | `/api/stats?date=YYYY-MM-DD` | Returns the all-time count and count for the requested date. |
 | `POST` | `/api/sessions` | Increments the all-time and date-specific session counts. |
+| `GET` | `/api/study-sessions/statistics` | Combines the preserved baseline with completed PostgreSQL records and reports PostgreSQL-only duration. |
+| `GET` | `/api/study-sessions/history` | Lists completed PostgreSQL sessions with stable cursor pagination. |
 | `POST` | `/api/study-sessions` | Starts an individual session, idempotent by client-generated UUID. |
 | `GET` | `/api/study-sessions/current` | Retrieves the deployment's one unfinished session, if present. |
 | `POST` | `/api/study-sessions/{id}/pause` | Persists active duration and pauses a session. |
@@ -258,7 +271,7 @@ The Express `x-powered-by` header is disabled.
 
 The date value is validated against the `YYYY-MM-DD` format and checked as a real calendar date. Invalid dates receive an HTTP `400` response.
 
-The legacy session endpoint responds with HTTP `201` when an aggregate is recorded. Lifecycle mutations use optimistic `version` checks and transactions. Validation errors return `400`, missing sessions `404`, lifecycle or concurrency conflicts `409`, and database failures `503`. See `API.md` for request and response formats.
+The legacy session endpoint responds with HTTP `201` when an aggregate is recorded by default. When `GROW_KIND_STATISTICS_SOURCE=postgres` is enabled after baseline import, it returns `410`. Lifecycle mutations use optimistic `version` checks and transactions. Validation errors return `400`, missing sessions `404`, lifecycle or concurrency conflicts `409`, and database failures `503`. See `API.md` for request and response formats.
 
 ### 5.3 Current data storage
 
@@ -282,7 +295,9 @@ The current data shape is:
 
 The backend creates the data directory and initial file if they do not exist.
 
-Individual lifecycle records and checkpoint receipts are stored in PostgreSQL. Prisma migrations define lifecycle checks, checkpoint uniqueness, and a partial unique index allowing at most one `IN_PROGRESS` session per deployment. The stores remain separate: the JSON counts have not been imported, and `/api/stats` does not count individual PostgreSQL rows. No production data migration or statistics cutover is included.
+Individual lifecycle records and checkpoint receipts are stored in PostgreSQL. Prisma migrations define lifecycle checks, checkpoint uniqueness, and a partial unique index allowing at most one `IN_PROGRESS` session per deployment. Phase 3.5 adds a PostgreSQL baseline table for the legacy overall count and separate date-keyed counts. Statistics combine that baseline with completed PostgreSQL sessions; actual study time and history include completed PostgreSQL records only. Any baseline discrepancy is reported without altering either value.
+
+`GROW_KIND_STATISTICS_SOURCE=postgres` selects the new source for backward-compatible `GET /api/stats` and returns `410 Gone` from legacy `POST /api/sessions`. The default remains `legacy`. The Phase 3.5 migration and import command are prepared, but no migration is applied and no import has been run. The importer requires a matching explicit database-name confirmation, restricts connections to a loopback host, creates and checksum-verifies a byte-identical backup before validating data, and imports the baseline and daily rows in one transaction. A rerun with the same source checksum is a no-op; a different existing source requires manual review.
 
 **Current limitation:** legacy JSON storage remains a single-file mechanism and is not suitable for concurrent multi-instance writes. PostgreSQL session records are deployment-wide because user accounts and per-user isolation are not implemented.
 
@@ -292,9 +307,9 @@ Individual lifecycle records and checkpoint receipts are stored in PostgreSQL. P
 
 1. The frontend determines the current local calendar date.
 2. It sends `GET /api/stats?date=YYYY-MM-DD`.
-3. Express validates the date and reads the legacy JSON file.
-4. The backend returns the all-time and requested-day counts.
-5. The frontend updates the progress display.
+3. The statistics service combines the imported aggregate baseline with completed PostgreSQL records and returns PostgreSQL-only active duration.
+4. The history service returns completed PostgreSQL records using stable cursor pagination.
+5. The frontend updates progress and history views. These calls require the Phase 3.5 migration and baseline import.
 
 **Recording an individual study session**
 
@@ -303,7 +318,7 @@ Individual lifecycle records and checkpoint receipts are stored in PostgreSQL. P
 3. When the local countdown reaches zero, the frontend asks the backend to complete the record. The backend's active-time calculation is authoritative; a premature request returns the confirmed session and remaining duration.
 4. Uncertain mutation outcomes are reconciled against the current server session before a versioned retry. Completion and checkpoint retries use the API's idempotency behavior.
 5. Breaks remain in the browser and start only after the learner chooses a phase.
-6. The React frontend continues to load progress totals from `GET /api/stats`. It does not call the JSON-backed `POST /api/sessions` when completing a PostgreSQL-backed session, so the two stores remain independent until the planned statistics cutover.
+6. The React frontend loads progress and history from the new PostgreSQL statistics endpoints. It does not call the JSON-backed `POST /api/sessions` when completing a PostgreSQL-backed session. `GET /api/stats` remains legacy-backed by default and has an explicit PostgreSQL compatibility mode for a later authorized cutover.
 
 The lifecycle API reports success only after the corresponding database transaction commits. When an API operation fails, the frontend preserves the last confirmed server state and presents a retry message.
 
@@ -423,6 +438,8 @@ Node's built-in test runner covers timer-core and Express API behavior. Vitest w
 
 PostgreSQL study-session integration tests use the real Prisma client and are run separately with `npm run test:integration`. The command generates Prisma Client first, then requires an explicit process-level `DATABASE_URL` for the `grow_kind_test` database on a loopback host (`localhost`, `127.0.0.1`, or `::1`). It does not fall back to `.env`, run migrations, or reset the database. Apply the existing migration beforehand, run the tests sequentially, and ensure the test database has no existing `IN_PROGRESS` session. Each test deletes only records created under its own generated session IDs. Ordinary `npm test` does not connect to PostgreSQL.
 
+Statistics integration tests are separate as well: `npm run test:statistics:integration` uses the same fail-closed `grow_kind_test` target guard, requires the Phase 3.5 migration to have been applied to that test database, and refuses a pre-existing baseline. It cleans only the baseline and session rows it creates. It never runs a migration or touches `grow_kind_dev`.
+
 ### 7.7 Delivery and infrastructure direction
 
 | Area | Candidate direction | When it may be useful |
@@ -534,4 +551,4 @@ Keep the current implementation, accepted decisions, and future proposals clearl
 
 ---
 
-**Architecture summary:** Grow Kind has a React/Vite study timer served in production by Node.js/Express. Express exposes the existing JSON aggregate API and a separate Prisma-backed PostgreSQL API for individual study-session lifecycles. The frontend uses PostgreSQL for study-session lifecycle operations and still reads progress totals from the legacy JSON API; PostgreSQL records are not included in those totals. Legacy data migration and statistics cutover remain later work.
+**Architecture summary:** Grow Kind has a React/Vite study timer served in production by Node.js/Express. Express exposes the legacy JSON aggregate API, Prisma-backed lifecycle operations, and new PostgreSQL statistics and history APIs. The statistics implementation combines a separately preserved legacy aggregate baseline with completed PostgreSQL sessions; actual study time and history use PostgreSQL records only. The Phase 3.5 schema migration and legacy import are prepared but remain unapplied/unexecuted pending separate authorization.

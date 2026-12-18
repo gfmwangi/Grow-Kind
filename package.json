@@ -18,7 +18,10 @@
     "build": "vite build --config vite.config.js",
     "test": "npm run build && node --test && vitest run --config vite.config.js",
     "pretest:integration": "npm run prisma:generate",
-    "test:integration": "node --test --test-concurrency=1 backend/integration/study-sessions-postgres.js"
+    "test:integration": "node --test --test-concurrency=1 backend/integration/study-sessions-postgres.js",
+    "pretest:statistics:integration": "npm run prisma:generate",
+    "test:statistics:integration": "node --test --test-concurrency=1 backend/integration/statistics-postgres.js",
+    "stats:import-legacy": "node backend/scripts/import-legacy-statistics.js"
   },
   "dependencies": {
     "@prisma/adapter-pg": "^7.10.1",
