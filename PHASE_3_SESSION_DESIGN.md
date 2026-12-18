@@ -1,12 +1,12 @@
 # Grow Kind — Phase 3.1 Study Session Data Design
 
-**Status:** Approved in Phase 3.1 and implemented in the backend during Phases 3.2 and 3.3. This document preserves the original proposal and records its current implementation status.
+**Status:** Approved in Phase 3.1; backend implementation completed in Phases 3.2 and 3.3; React timer integration completed in Phase 3.4. This document preserves the original proposal and records subsequent implementation status.
 
 ## 1. Purpose and scope
 
 This document defines the data model and lifecycle needed for Grow Kind to retain individual study attempts, including completed, unfinished, and abandoned sessions. It covers reliable active-time accounting, recovery after browser interruption, duplicate-request protection, and preservation of existing aggregate statistics.
 
-The original proposal preceded implementation and followed the JavaScript, React/Vite, Node.js/Express, and REST/JSON stack. PostgreSQL and Prisma 7 are now integrated for the individual study-session lifecycle API. The backend model, migration, service, and routes described in this document were implemented in Phases 3.2 and 3.3. React has not yet been connected to those lifecycle routes. Frontend recovery and lifecycle controls, as well as the statistics cutover, remain future work.
+The original proposal preceded implementation and followed the JavaScript, React/Vite, Node.js/Express, and REST/JSON stack. PostgreSQL and Prisma 7 are now integrated for the individual study-session lifecycle API. The backend model, migration, service, and routes described in this document were implemented in Phases 3.2 and 3.3. Phase 3.4 connected the React timer to these lifecycle routes, including explicit recovery, lifecycle controls, and periodic checkpoints. The statistics cutover remains future work.
 
 No user-account relationship is included in this phase. Under the current single-learner product assumption, each deployment may have only one unfinished `IN_PROGRESS` study session at a time, including a paused session. Records are not isolated among multiple learners using the same server. This deployment-wide restriction must be revisited when accounts and user isolation are introduced.
 
@@ -16,15 +16,15 @@ The backend retains `GET /api/health`, `GET /api/stats`, and `POST /api/sessions
 
 Individual study-session records are persisted in PostgreSQL using the Prisma schema and migration. The backend exposes start, current-session retrieval, pause, resume/recovery, checkpoint, completion, and abandonment operations. It calculates active duration on the server, uses checkpoint operation IDs and version checks, and enforces one unfinished session per deployment.
 
-The React frontend still uses the legacy aggregate endpoint. It does not yet call the lifecycle API or recover a persisted session after a refresh. Its timer state is still held in memory and is therefore lost on refresh. The aggregate counts do not include PostgreSQL lifecycle records and must not be treated as a history of individual sessions.
+The React frontend now uses the lifecycle API for study-session records and can recover an unfinished server-side session after a refresh. The smooth countdown remains browser state, while the server-confirmed duration and status are authoritative. The frontend continues to read aggregate counts from the legacy JSON endpoint; these totals do not include PostgreSQL lifecycle records and must not be treated as a history of individual sessions.
 
-The legacy aggregate API contract remains unchanged. No historical JSON totals have been imported, and no statistics cutover has been implemented. PostgreSQL lifecycle records and JSON aggregate totals remain separate. Frontend integration must define a deliberate cutover so that one completed session is not recorded through both workflows.
+The legacy aggregate API contract remains unchanged. No historical JSON totals have been imported, and no statistics cutover has been implemented. PostgreSQL lifecycle records and JSON aggregate totals remain separate. The Phase 3.4 frontend records a study completion only through the lifecycle API and does not also call the legacy aggregate completion endpoint.
 
 ## 3. Session lifecycle and state transitions
 
 The implemented backend status enum has three values: `IN_PROGRESS`, `COMPLETED`, and `ABANDONED`.
 
-Pausing does not introduce a fourth status. A paused attempt remains `IN_PROGRESS`, but its `activeSegmentStartedAt` timestamp is cleared. The following table describes the backend lifecycle behavior. Connecting these operations to the React timer remains future work.
+Pausing does not introduce a fourth status. A paused attempt remains `IN_PROGRESS`, but its `activeSegmentStartedAt` timestamp is cleared. The following table describes the implemented backend lifecycle and React integration behavior.
 
 | Event | Result |
 | --- | --- |
@@ -132,7 +132,7 @@ Completion is governed by server-calculated active duration. The backend remains
 
 ## 5. Active-time calculation and checkpoint strategy
 
-The backend accepts server-acknowledged checkpoint requests. The original design recommends a checkpoint about every 15 seconds while a study attempt is running. Automatic checkpoint scheduling from the React frontend has not yet been implemented.
+The backend accepts server-acknowledged checkpoint requests. The React frontend schedules a checkpoint every 15 seconds while a study attempt is running. A checkpoint is not considered saved until the server acknowledges it; retries reuse the operation ID so an interval is not applied twice.
 
 Each checkpoint request carries:
 
@@ -192,11 +192,11 @@ Do not rely on `beforeunload`, `pagehide`, or other browser-close events. They a
 
 The backend implements retrieval of the deployment's current unfinished session and a recovery resume operation.
 
-On application startup, the future frontend integration should request that session, if present, and present a clear choice to resume or abandon. It must not automatically resume.
+On application startup, the frontend requests the current unfinished session, if present, and presents a clear choice to resume or abandon. It does not automatically resume.
 
 When resuming with recovery enabled, the server discards the stale active segment without adding time since the last successful checkpoint. It then starts a new active segment at server time. This means time while the browser was closed is excluded.
 
-When abandoning after an interruption, the frontend should use `discardUncheckpointed: true` to preserve the checkpointed duration without adding the unknown interval. The React frontend does not yet perform this startup or recovery flow.
+When abandoning after an interruption, the frontend uses `discardUncheckpointed: true` to preserve the checkpointed duration without adding the unknown interval.
 
 If the browser was simply paused, `activeSegmentStartedAt` is already null. Resuming starts a new segment on the same record; abandoning ends that record.
 
@@ -246,7 +246,7 @@ The rules below describe the future statistics cutover. Currently, `GET /api/sta
 - `IN_PROGRESS` and `ABANDONED` records never contribute to completed-session counts.
 - Do not derive the legacy overall total by summing its daily map. Preserve both values independently as imported.
 - Count database rows, not requests. A terminal status transition is counted once regardless of retries.
-- **Recommended date policy:** use the learner's browser-local calendar date for daily statistics, consistent with the current frontend's `getLocalDateKey()` behavior. The lifecycle API accepts a `YYYY-MM-DD` completion date. The backend validates the exact format and that it is a real calendar date, then stores it in `completedOn` as PostgreSQL `DATE`. The React frontend does not yet send this lifecycle request. `endedAt` remains the authoritative server-generated timestamp and is not derived from the browser date. The date label is stored separately because it expresses the learner-facing day bucket. Keep the existing API's omitted-date UTC fallback unchanged until a separately reviewed cutover.
+- **Recommended date policy:** use the learner's browser-local calendar date for daily statistics, consistent with the current frontend's `getLocalDateKey()` behavior. The lifecycle API accepts a `YYYY-MM-DD` completion date. The backend validates the exact format and that it is a real calendar date, then stores it in `completedOn` as PostgreSQL `DATE`. The React frontend sends this date when requesting completion. `endedAt` remains the authoritative server-generated timestamp and is not derived from the browser date. The date label is stored separately because it expresses the learner-facing day bucket. Keep the existing API's omitted-date UTC fallback unchanged until a separately reviewed cutover.
 
 During cutover, a completed session must be recorded in exactly one place: either through the existing aggregate API or through the individual-session workflow. The frontend must not call both for one completion.
 
@@ -267,13 +267,13 @@ The routes validate inputs and return validation, conflict, not-found, and stora
 
 There is no endpoint to retrieve an arbitrary session by ID. The existing `/api/stats` and `/api/sessions` routes remain JSON-backed and unchanged. No statistics aggregation or historical-data cutover is implemented.
 
-The React frontend has not been integrated with these lifecycle endpoints. Future frontend work must connect timer start, pause, resume/recovery, checkpoints, completion, and abandonment to the API. It must surface pending and failed saves, use the backend result as the completion authority, and avoid recording a completion through both the lifecycle and legacy aggregate APIs.
+Phase 3.4 integrates the React timer with these lifecycle endpoints. The frontend offers explicit recovery, surfaces pending and failed saves, reconciles uncertain pause, resume, and completion outcomes against the current server session before retrying, and uses backend-calculated duration and status as the completion authority. It does not call the legacy aggregate completion API for the same session.
 
-A frontend checkpoint cadence and the final statistics cutover policy remain future decisions.
+The implemented frontend checkpoint cadence is 15 seconds. The final statistics cutover policy remains future work.
 
 ## 11. Edge cases and failure handling
 
-The service and routes implement the backend persistence and error behavior described below. Requirements for visible pending states, learner feedback, and retry controls remain frontend integration work.
+The service and routes implement the backend persistence and error behavior described below. The React integration preserves the last confirmed server state and gives the learner pending, success, or retry feedback for lifecycle operations.
 
 - **Refresh or browser close during a run:** retain the last checkpoint. On return, offer resume or abandon and discard the unknown uncheckpointed tail.
 - **Database or network failure during start:** no confirmed row means no timer start. Keep the ready state, show an error and retry action, and reuse the same session UUID. A retry after a committed-but-unacknowledged start returns that existing row.
@@ -307,20 +307,24 @@ The following backend capabilities are implemented. Unit tests cover the lifecyc
 6. Invalid input, stale versions, invalid transitions, missing records, and storage failures return the documented API errors. Storage failures do not report unpersisted changes as successful.
 7. The deployment-wide unfinished-session constraint and its scope under the current single-learner assumption are enforced in PostgreSQL.
 
-### Remaining frontend integration and data cutover
+### React integration and remaining data cutover
 
-These criteria are not yet met by the React application:
+Phase 3.4 implements the following frontend criteria:
 
-1. Wire study timer actions to the lifecycle API, show persisted current-session recovery choices, and never start or transition based only on unconfirmed local state.
-2. Add frontend checkpoint scheduling, operation-ID retry handling, and clear feedback for pending or failed saves. Offline session synchronization remains excluded.
-3. Keep break phases outside the study-session records and map reset or stop to abandonment only after backend confirmation.
-4. Integrate completed-session display with a separately approved statistics cutover so each completion is counted once.
-5. Import legacy JSON totals only after backup and review. Preserve the overall total and daily values independently, and do not fabricate individual historical rows.
-6. Keep the existing aggregate API behavior compatible until that cutover is reviewed and implemented.
+1. Study start, pause, resume/recovery, checkpoint, completion, and abandonment use the lifecycle API; a persisted current session requires an explicit recovery choice.
+2. Checkpoints run every 15 seconds and retry with the same operation ID. The UI reports pending and failed operations, and offline session synchronization remains excluded.
+3. Break phases remain outside the study-session records. Reset abandons an unfinished session only after backend confirmation.
+4. The local countdown cannot declare completion. The UI waits for server status and resumes from server-confirmed remaining duration if completion is premature.
+5. Uncertain pause, resume, and completion outcomes are reconciled against current server state before retrying with a fresh version where applicable.
+
+The following remain future work:
+
+1. Integrate PostgreSQL session records into progress totals through a separately reviewed statistics cutover. The React frontend currently reads only legacy JSON-backed totals and does not call both completion APIs.
+2. Import legacy JSON totals only after backup and review. Preserve overall and daily values independently, and do not fabricate individual historical rows.
+3. Keep the existing aggregate API behavior compatible until that cutover is reviewed and implemented.
 
 ## 13. Explicitly deferred functionality
 
-- React integration with the individual lifecycle API and frontend recovery/checkpoint UX.
 - Legacy JSON historical-data migration and statistics cutover.
 - Authentication, user accounts, learner isolation, cross-device synchronization, and account relationships.
 - Study tasks, subjects, goals, notes, analytics, collaboration, and AI features.
@@ -332,5 +336,4 @@ These criteria are not yet met by the React application:
 
 ## Unresolved technical questions
 
-1. What checkpoint cadence and maximum progress-loss window should the frontend promise when the browser or network is interrupted? The current 15-second interval remains a design recommendation; automatic scheduling is not implemented.
-2. What is the rollout policy for the existing `POST /api/sessions` when the React frontend adopts individual-session endpoints, so old clients and new records cannot double-count?
+1. What compatibility and retirement policy should apply to `POST /api/sessions` after a separately reviewed statistics cutover?

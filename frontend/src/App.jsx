@@ -4,11 +4,11 @@ import "../session-api.js";
 import SettingsCard from "./components/SettingsCard.jsx";
 import StatsCard from "./components/StatsCard.jsx";
 import TimerCard from "./components/TimerCard.jsx";
+import useStudySession from "./use-study-session.js";
 
 const SETTINGS_KEY = "studyTimerSettings";
 const SOUND_KEY = "studyTimerSoundEnabled";
-const { createTimerState, startTimer, advanceTimer, pauseTimer, startNextPhase, resetTimer, createSubmissionGuard } = window.GrowKindTimer;
-const { postCompletedSession } = window.GrowKindSessionApi;
+const { createTimerState, startTimer, advanceTimer, pauseTimer, startNextPhase, resetTimer } = window.GrowKindTimer;
 
 function clampNumber(value, fallback, minimum, maximum) {
   const number = Number(value);
@@ -44,18 +44,21 @@ export default function App() {
   const [stats, setStats] = useState({ totalSessions: 0, todaySessions: 0 });
   const [statsMessage, setStatsMessage] = useState("Loading totals...");
   const [timerNote, setTimerNote] = useState(() => getStudyBreakMessage(loadSettings().breakMinutes));
-  const [completionSave, setCompletionSave] = useState({ id: null, state: "idle" });
+  const studySession = useStudySession();
+  const [completionPending, setCompletionPending] = useState(false);
+  const [completionFailed, setCompletionFailed] = useState(false);
   const [timer, setTimer] = useState(() => createTimerState(settings));
   const timerRef = useRef(timer);
   const completionHandlerRef = useRef(null);
-  const submissionGuard = useRef(createSubmissionGuard());
   const audioContext = useRef(null);
+  const actionPending = useRef(false);
+  const initializedSessionId = useRef(null);
 
   timerRef.current = timer;
 
   const notifyPhaseComplete = useCallback((completion) => {
     if (soundEnabled) void playNotification(audioContext);
-    completionHandlerRef.current?.(completion);
+    void completionHandlerRef.current?.(completion);
   }, [soundEnabled]);
 
   const refreshTimer = useCallback(() => setTimer({ ...timerRef.current }), []);
@@ -63,6 +66,7 @@ export default function App() {
   useEffect(() => {
     if (!timer.isRunning) return undefined;
     const intervalId = window.setInterval(() => {
+      if (actionPending.current) return;
       const completion = advanceTimer(timerRef.current, Date.now());
       refreshTimer();
       if (completion) notifyPhaseComplete(completion);
@@ -74,32 +78,51 @@ export default function App() {
     document.body.dataset.phase = timer.phase;
   }, [timer.phase]);
 
-  const submitCompletion = useCallback(async (completion) => {
-    if (!submissionGuard.current.begin(completion)) return;
-    setCompletionSave({ id: completion.id, state: "saving" });
-    setTimerNote("Study session complete. Saving your session...");
-    try {
-      const updatedStats = await postCompletedSession(getLocalDateKey());
-      submissionGuard.current.finish(completion, true);
-      setStats(updatedStats);
-      setStatsMessage("Completed session saved.");
-      setCompletionSave({ id: completion.id, state: "saved" });
-      if (timerRef.current.completion?.id === completion.id) {
-        setTimerNote("Study session complete and saved. Choose what you would like to do next.");
-      }
-    } catch (error) {
-      submissionGuard.current.finish(completion, false);
-      setStatsMessage("This session finished, but its total could not be saved.");
-      setCompletionSave({ id: completion.id, state: "failed" });
-      if (timerRef.current.completion?.id === completion.id) {
-        setTimerNote("Study session complete, but it could not be saved. Choose Retry saving or continue.");
-      }
-    }
-  }, []);
+  useEffect(() => {
+    const current = studySession.session;
+    if (!studySession.ready || !studySession.recoveryRequired || !current || initializedSessionId.current === current.id) return;
+    initializedSessionId.current = current.id;
+    const planned = current.plannedDurationSeconds;
+    const confirmedMs = current.actualDurationMilliseconds;
+    const remaining = Math.max(0, Math.ceil((planned * 1000 - confirmedMs) / 1000));
+    setTimer((previous) => ({
+      ...previous,
+      phase: "study",
+      phaseLengthSeconds: planned,
+      remainingSeconds: remaining,
+      isRunning: false,
+      hasStarted: true,
+      endTime: null,
+      completion: null
+    }));
+    setTimerNote("An unfinished session was found. Choose whether to resume or abandon it.");
+  }, [studySession.ready, studySession.recoveryRequired, studySession.session]);
 
-  completionHandlerRef.current = (completion) => {
+  completionHandlerRef.current = async (completion) => {
     if (completion.phase === "study") {
-      void submitCompletion(completion);
+      setCompletionPending(true);
+      setTimerNote("Timer reached zero. Confirming active study time with the server...");
+      try {
+        const result = await studySession.complete(getLocalDateKey());
+        if (result.durationNotMet) {
+          setCompletionFailed(false);
+          const current = timerRef.current;
+          current.completion = null;
+          current.remainingSeconds = Math.max(1, Math.ceil(result.remainingMilliseconds / 1000));
+          current.phaseLengthSeconds = Math.max(current.phaseLengthSeconds, current.remainingSeconds);
+          current.isRunning = false;
+          current.hasStarted = true;
+          current.endTime = null;
+          if (startTimer(current, Date.now())) refreshTimer();
+          setTimerNote("The server has not yet confirmed the planned duration. The timer has resumed from the confirmed remaining time.");
+          return;
+        }
+        setCompletionFailed(false);
+        setTimerNote("Study session completed and saved. Choose what you would like to do next.");
+      } catch (error) {
+        setCompletionFailed(true);
+        setTimerNote("Completion could not be confirmed. Your last saved session state is preserved. Retry by starting the completion check again.");
+      } finally { setCompletionPending(false); }
     } else {
       setTimerNote("Break complete. Choose what you would like to do next.");
     }
@@ -115,7 +138,7 @@ export default function App() {
       .then((loadedStats) => {
         if (!isMounted) return;
         setStats(loadedStats);
-        setStatsMessage("Your totals are stored in a file on the app server.");
+        setStatsMessage("These legacy totals are stored in a server-side JSON file. PostgreSQL study sessions are not included yet.");
       })
       .catch(() => {
         if (isMounted) setStatsMessage("Could not load totals. Check that the app is running.");
@@ -123,33 +146,101 @@ export default function App() {
     return () => { isMounted = false; };
   }, []);
 
-  function toggleTimer() {
+  async function toggleTimer() {
+    if (!studySession.ready || studySession.busy || actionPending.current || completionPending) return;
     const currentTimer = timerRef.current;
     if (currentTimer.isRunning) {
-      const completion = pauseTimer(currentTimer, Date.now());
-      refreshTimer();
-      if (completion) notifyPhaseComplete(completion);
+      if (currentTimer.phase === "study" && studySession.session?.status === "IN_PROGRESS") {
+        actionPending.current = true;
+        setTimerNote("Saving pause...");
+        try {
+          const paused = await studySession.pause();
+          const completion = pauseTimer(currentTimer, Date.now());
+          currentTimer.phaseLengthSeconds = paused.plannedDurationSeconds;
+          currentTimer.remainingSeconds = Math.max(0, Math.ceil((paused.plannedDurationSeconds * 1000 - paused.actualDurationMilliseconds) / 1000));
+          if (completion) currentTimer.completion = null;
+          refreshTimer();
+          setTimerNote("Study session paused and saved.");
+        } catch (error) {
+          setTimerNote("Pause was not confirmed. The timer and last saved session state are preserved; try again.");
+        } finally { actionPending.current = false; }
+      } else {
+        const completion = pauseTimer(currentTimer, Date.now());
+        refreshTimer();
+        if (completion) notifyPhaseComplete(completion);
+      }
       return;
     }
-    if (startTimer(currentTimer, Date.now())) {
+    if (currentTimer.phase === "study") {
+      actionPending.current = true;
+      const resumingStudy = studySession.session?.status === "IN_PROGRESS";
+      setTimerNote(resumingStudy ? "Saving resume..." : "Saving study session...");
+      try {
+        if (resumingStudy) {
+          const resumed = await studySession.resume(false);
+          initializedSessionId.current = resumed.id;
+        } else {
+          const created = await studySession.start(currentTimer.phaseLengthSeconds);
+          initializedSessionId.current = created.id;
+        }
+        if (startTimer(currentTimer, Date.now())) {
+          if (soundEnabled) prepareAudio(audioContext);
+          refreshTimer();
+          setTimerNote(resumingStudy ? "Study session resumed and saved." : "Study session started. Stay with this task.");
+        } else if (currentTimer.remainingSeconds <= 0) {
+          requestCompletedPhase(currentTimer);
+        }
+      } catch (error) {
+        setTimerNote("The study session was not started because the server could not confirm it. Retry when connected.");
+      } finally { actionPending.current = false; }
+    } else if (startTimer(currentTimer, Date.now())) {
       if (soundEnabled) prepareAudio(audioContext);
       refreshTimer();
     }
   }
 
-  function resetCurrentTimer() {
+  async function resetCurrentTimer() {
+    if (studySession.busy || actionPending.current) return;
+    if (studySession.session?.status === "IN_PROGRESS") {
+      actionPending.current = true;
+      setTimerNote("Saving the decision to end this study session...");
+      try {
+        await studySession.abandon(false);
+        initializedSessionId.current = null;
+      } catch (error) {
+        setTimerNote("The session could not be ended. The timer and saved session state are preserved; retry reset when connected.");
+        return;
+      } finally { actionPending.current = false; }
+    }
     resetTimer(timerRef.current, settings.studyMinutes, settings.breakMinutes);
-    setCompletionSave({ id: null, state: "idle" });
+    setCompletionFailed(false);
     setTimerNote(getStudyBreakMessage(settings.breakMinutes));
     refreshTimer();
   }
 
-  function continueWithPhase(phase) {
-    if (!startNextPhase(timerRef.current, phase, Date.now())) return;
+  async function continueWithPhase(phase) {
+    if (studySession.busy || completionPending || actionPending.current) return;
+    const current = timerRef.current;
+    if (phase === "study") {
+      actionPending.current = true;
+      try {
+        setTimerNote("Saving the next study session...");
+        const created = await studySession.start(settings.studyMinutes * 60);
+        initializedSessionId.current = created.id;
+        resetTimer(current, settings.studyMinutes, settings.breakMinutes);
+        setCompletionFailed(false);
+        if (!startTimer(current, Date.now())) return;
+        if (soundEnabled) prepareAudio(audioContext);
+        setTimerNote("Study session started. Stay with this task.");
+        refreshTimer();
+      } catch (error) {
+        setTimerNote("The next study session was not started because the server could not confirm it.");
+      } finally { actionPending.current = false; }
+      return;
+    }
+    if (!startNextPhase(current, phase, Date.now())) return;
     if (soundEnabled) prepareAudio(audioContext);
-    setTimerNote(phase === "study"
-      ? "Study session started. Stay with this task."
-      : "Break started. Take a moment to recharge.");
+    setTimerNote("Break started. Take a moment to recharge.");
     refreshTimer();
   }
 
@@ -163,11 +254,15 @@ export default function App() {
     const nextSettings = { studyMinutes, breakMinutes };
     window.localStorage.setItem(SETTINGS_KEY, JSON.stringify(nextSettings));
     setSettings(nextSettings);
-    resetTimer(timerRef.current, studyMinutes, breakMinutes);
-    setCompletionSave({ id: null, state: "idle" });
-    setTimerNote(getStudyBreakMessage(breakMinutes));
-    refreshTimer();
-    setSettingsMessage("Timer lengths saved. The current timer has been reset.");
+    if (!studySession.session && !timerRef.current.isRunning && !timerRef.current.completion) {
+      resetTimer(timerRef.current, studyMinutes, breakMinutes);
+      setCompletionFailed(false);
+      refreshTimer();
+      setTimerNote(getStudyBreakMessage(breakMinutes));
+      setSettingsMessage("Timer lengths saved. The ready timer has been updated.");
+    } else {
+      setSettingsMessage("Timer lengths saved. They will apply to the next study or break phase.");
+    }
   }
 
   function toggleSound() {
@@ -177,13 +272,19 @@ export default function App() {
     if (nextSoundEnabled) prepareAudio(audioContext);
   }
 
-  function retrySave() {
-    const completion = timerRef.current.completion;
-    if (!completion || completionSave.id !== completion.id || completionSave.state !== "failed") return;
-    void submitCompletion(completion);
+  function requestCompletedPhase(currentTimer) {
+    currentTimer.isRunning = false;
+    currentTimer.endTime = null;
+    currentTimer.remainingSeconds = 0;
+    currentTimer.completionSequence += 1;
+    currentTimer.completion = { id: currentTimer.completionSequence, phase: currentTimer.phase };
+    refreshTimer();
+    notifyPhaseComplete(currentTimer.completion);
   }
 
   const completion = timer.completion;
+  const serverCompleted = studySession.session?.status === "COMPLETED";
+  const visibleTimer = completionPending ? { ...timer, completion: null } : timer;
 
   return (
     <div className="page-shell">
@@ -207,13 +308,51 @@ export default function App() {
 
         <div className="workspace">
           <TimerCard
-            timer={timer}
+            timer={visibleTimer}
             timerNote={timerNote}
-            retryVisible={completion?.phase === "study" && completionSave.id === completion.id && completionSave.state === "failed"}
+            completionPending={completionPending}
+            completionFailed={completionFailed}
+            completionConfirmed={serverCompleted}
+            controlsDisabled={!studySession.ready || studySession.busy || actionPending.current}
+            recoverySession={studySession.ready && studySession.recoveryRequired && studySession.session?.status === "IN_PROGRESS" && !completion ? studySession.session : null}
             onToggle={toggleTimer}
             onReset={resetCurrentTimer}
             onContinue={continueWithPhase}
-            onRetry={retrySave}
+            onRecover={() => {
+              actionPending.current = true;
+              setTimerNote("Saving your recovery choice...");
+              void studySession.resume(Boolean(studySession.session?.activeSegmentStartedAt)).then((resumed) => {
+                const active = timerRef.current;
+                initializedSessionId.current = resumed.id;
+                active.phaseLengthSeconds = resumed.plannedDurationSeconds;
+                active.remainingSeconds = Math.max(0, Math.ceil((resumed.plannedDurationSeconds * 1000 - resumed.actualDurationMilliseconds) / 1000));
+                active.hasStarted = true;
+                if (active.remainingSeconds <= 0) {
+                  requestCompletedPhase(active);
+                } else {
+                  startTimer(active, Date.now());
+                  refreshTimer();
+                  setTimerNote("Study session resumed from server-confirmed progress.");
+                }
+              }).catch(() => setTimerNote("Could not resume the saved session. Retry when connected."))
+                .finally(() => { actionPending.current = false; });
+            }}
+            onAbandon={async () => {
+              setTimerNote("Saving your decision to abandon the session...");
+              try {
+                await studySession.abandon(Boolean(studySession.session?.activeSegmentStartedAt));
+                initializedSessionId.current = null;
+                resetTimer(timerRef.current, settings.studyMinutes, settings.breakMinutes);
+                setTimerNote("Saved study session abandoned. You can start again when ready.");
+                refreshTimer();
+              } catch (error) { setTimerNote("Could not abandon the saved session. Its last confirmed state is preserved."); }
+            }}
+            onRetryComplete={() => {
+              const pending = timerRef.current.completion;
+              if (pending?.phase === "study" && !completionPending) void completionHandlerRef.current?.(pending);
+            }}
+            sessionFeedback={studySession.message.startsWith("Saving study-time checkpoint") || studySession.message.startsWith("Study time checkpoint") ? studySession.message : ""}
+            allowStudyTransition={completion?.phase !== "study" || serverCompleted}
           />
           <aside className="side-column" aria-label="Session details and timer settings">
             <StatsCard stats={stats} message={statsMessage} />
