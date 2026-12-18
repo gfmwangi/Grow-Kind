@@ -1,6 +1,7 @@
 node_modules/
 frontend/dist/
 backend/data/sessions.json
+backend/data/backups/
 npm-debug.log*
 .DS_Store
 

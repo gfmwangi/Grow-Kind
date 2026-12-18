@@ -3,7 +3,7 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const sessionApi = require("../session-api");
-const { postCompletedSession, getCurrentStudySession, startStudySession, pauseStudySession, resumeStudySession, checkpointStudySession, completeStudySession, abandonStudySession, SessionApiError } = sessionApi;
+const { postCompletedSession, getCurrentStudySession, getStudyStatistics, getStudySessionHistory, startStudySession, pauseStudySession, resumeStudySession, checkpointStudySession, completeStudySession, abandonStudySession, SessionApiError } = sessionApi;
 
 test("completed session request preserves the existing API contract", async () => {
   let request;
@@ -81,4 +81,16 @@ test("lifecycle errors retain status, code, and server reconciliation details", 
       && error.code === "VERSION_CONFLICT"
       && error.payload.session.version === 4
   );
+});
+
+test("statistics and history helpers preserve date filters and cursor pagination parameters", async () => {
+  const requests = [];
+  const fetchImpl = async (url, options) => {
+    requests.push({ url, options });
+    return { ok: true, status: 200, json: async () => ({ items: [] }) };
+  };
+  await getStudyStatistics({ from: "2026-12-01", to: "2026-12-18" }, fetchImpl);
+  await getStudySessionHistory({ from: "2026-12-01", to: "2026-12-18", limit: 10, cursor: "opaque" }, fetchImpl);
+  assert.equal(requests[0].url, "/api/study-sessions/statistics?from=2026-12-01&to=2026-12-18");
+  assert.equal(requests[1].url, "/api/study-sessions/history?limit=10&from=2026-12-01&to=2026-12-18&cursor=opaque");
 });

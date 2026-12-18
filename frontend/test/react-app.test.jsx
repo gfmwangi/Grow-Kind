@@ -25,7 +25,7 @@ function sessionDto(overrides = {}) {
   };
 }
 
-function installApi({ current = null, completeFailureOnce = false, failCurrentReadAfterLostCompletion = false, durationNotMetOnce = false, pauseFailureOnce = false, resumeFailureOnce = false, checkpointFailureOnce = false, abandonFailureOnce = false, failCurrentReadAfterLostAbandon = false, holdFirstCheckpoint = false } = {}) {
+function installApi({ current = null, completeFailureOnce = false, failCurrentReadAfterLostCompletion = false, durationNotMetOnce = false, pauseFailureOnce = false, resumeFailureOnce = false, checkpointFailureOnce = false, abandonFailureOnce = false, failCurrentReadAfterLostAbandon = false, holdFirstCheckpoint = false, historyPages = [{ items: [], nextCursor: null }], historyHandler } = {}) {
   let session = current;
   let completionFailed = false;
   let currentReadFailed = false;
@@ -43,7 +43,16 @@ function installApi({ current = null, completeFailureOnce = false, failCurrentRe
     const method = options.method || "GET";
     const body = options.body ? JSON.parse(options.body) : {};
     calls.push({ url, method, body });
-    if (url.startsWith("/api/stats")) return response({ totalSessions: 8, todaySessions: 3 });
+    if (url.startsWith("/api/study-sessions/statistics")) return response({
+      totalSessions: 8, todaySessions: 3, actualStudyTimeMilliseconds: 3600000,
+      historicalBaseline: { discrepancy: 0 }
+    });
+    if (url.startsWith("/api/study-sessions/history")) {
+      const parsedUrl = new URL(url, window.location.origin);
+      if (historyHandler) return historyHandler({ url: parsedUrl, call: calls[calls.length - 1] });
+      const cursor = parsedUrl.searchParams.get("cursor");
+      return response(cursor ? historyPages[1] : historyPages[0]);
+    }
     if (url === "/api/study-sessions/current") {
       if (failCurrentReadAfterLostAbandon && abandonFailed && !abandonCurrentReadFailed) {
         abandonCurrentReadFailed = true;
@@ -121,13 +130,112 @@ afterEach(() => {
 });
 
 describe("React study timer with persisted sessions", () => {
-  it("renders, loads legacy JSON totals, and describes their separate storage", async () => {
+  it("renders combined totals and labels actual PostgreSQL-tracked study time", async () => {
     installApi();
     render(<App />);
-    expect(await screen.findByText("These legacy totals are stored in a server-side JSON file. PostgreSQL study sessions are not included yet.")).toBeTruthy();
+    expect(await screen.findByText(/Counts combine preserved historical totals and PostgreSQL sessions/)).toBeTruthy();
     expect(screen.getByRole("heading", { name: "One thing at a time." })).toBeTruthy();
     expect(screen.getByText("8")).toBeTruthy();
     expect(screen.getByText("3")).toBeTruthy();
+  });
+
+  it("renders completed PostgreSQL history, filters by browser date, and loads the next cursor page", async () => {
+    const historyPages = [
+      { items: [{ id: "first", completedOn: "2026-12-18", actualDurationMilliseconds: 3000000 }], nextCursor: "next-page" },
+      { items: [{ id: "second", completedOn: "2026-12-17", actualDurationMilliseconds: 1500000 }], nextCursor: null }
+    ];
+    const { calls } = installApi({ historyPages });
+    render(<App />);
+
+    expect(await screen.findByText("2026-12-18")).toBeTruthy();
+    expect(screen.getByText("50m studied")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+    expect(await screen.findByText("25m studied")).toBeTruthy();
+    expect(calls.some(call => call.url.includes("cursor=next-page"))).toBe(true);
+
+    fireEvent.change(screen.getByLabelText("From"), { target: { value: "2026-12-01" } });
+    fireEvent.change(screen.getByLabelText("To"), { target: { value: "2026-12-18" } });
+    fireEvent.click(screen.getByRole("button", { name: "Filter" }));
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(calls.some(call => call.url.includes("from=2026-12-01") && call.url.includes("to=2026-12-18"))).toBe(true);
+  });
+
+  it("invalidates history pagination when either date filter changes and starts submitted filters at page one", async () => {
+    const historyPages = [
+      { items: [{ id: "filtered", completedOn: "2026-12-18", actualDurationMilliseconds: 3000000 }], nextCursor: "filtered-cursor" },
+      { items: [{ id: "next", completedOn: "2026-12-17", actualDurationMilliseconds: 1500000 }], nextCursor: null }
+    ];
+    const { calls } = installApi({ historyPages });
+    render(<App />);
+    expect(await screen.findByText("50m studied")).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText("From"), { target: { value: "2026-12-01" } });
+    expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
+    fireEvent.change(screen.getByLabelText("To"), { target: { value: "2026-12-18" } });
+    fireEvent.click(screen.getByRole("button", { name: "Filter" }));
+    expect(await screen.findByText("50m studied")).toBeTruthy();
+
+    const filteredRequest = calls.filter(call => call.url.startsWith("/api/study-sessions/history"))
+      .map(call => new URL(call.url, window.location.origin))
+      .find(url => url.searchParams.get("from") === "2026-12-01");
+    expect(filteredRequest?.searchParams.get("cursor")).toBeNull();
+    expect(screen.getByRole("button", { name: "Load more" })).toBeTruthy();
+
+    fireEvent.change(screen.getByLabelText("To"), { target: { value: "2026-12-17" } });
+    expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
+  });
+
+  it("loads more with the filters belonging to the displayed result set", async () => {
+    const historyPages = [
+      { items: [{ id: "first", completedOn: "2026-12-18", actualDurationMilliseconds: 3000000 }], nextCursor: "range-cursor" },
+      { items: [{ id: "second", completedOn: "2026-12-17", actualDurationMilliseconds: 1500000 }], nextCursor: null }
+    ];
+    const { calls } = installApi({ historyPages });
+    render(<App />);
+    await screen.findByText("50m studied");
+    fireEvent.change(screen.getByLabelText("From"), { target: { value: "2026-12-01" } });
+    fireEvent.change(screen.getByLabelText("To"), { target: { value: "2026-12-18" } });
+    fireEvent.click(screen.getByRole("button", { name: "Filter" }));
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+    await screen.findByText("25m studied");
+
+    const historyRequests = calls.filter(call => call.url.startsWith("/api/study-sessions/history"))
+      .map(call => new URL(call.url, window.location.origin));
+    const pageRequest = historyRequests.find(url => url.searchParams.get("cursor") === "range-cursor");
+    expect(pageRequest?.searchParams.get("from")).toBe("2026-12-01");
+    expect(pageRequest?.searchParams.get("to")).toBe("2026-12-18");
+  });
+
+  it("does not let a stale history request overwrite a newer filter result", async () => {
+    let releaseStaleRequest;
+    const { calls } = installApi({ historyHandler: ({ url }) => {
+      const from = url.searchParams.get("from");
+      if (from === "2026-12-01") return new Promise(resolve => { releaseStaleRequest = () => resolve(response({
+        items: [{ id: "stale", completedOn: "2026-12-01", actualDurationMilliseconds: 60000 }], nextCursor: null
+      })); });
+      if (from === "2026-12-02") return response({
+        items: [{ id: "current", completedOn: "2026-12-02", actualDurationMilliseconds: 120000 }], nextCursor: null
+      });
+      return response({ items: [], nextCursor: null });
+    } });
+    render(<App />);
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+
+    fireEvent.change(screen.getByLabelText("From"), { target: { value: "2026-12-01" } });
+    fireEvent.change(screen.getByLabelText("To"), { target: { value: "2026-12-01" } });
+    fireEvent.click(screen.getByRole("button", { name: "Filter" }));
+    await act(async () => { await Promise.resolve(); });
+    expect(calls.some(call => call.url.includes("from=2026-12-01"))).toBe(true);
+
+    fireEvent.change(screen.getByLabelText("From"), { target: { value: "2026-12-02" } });
+    fireEvent.change(screen.getByLabelText("To"), { target: { value: "2026-12-02" } });
+    fireEvent.click(screen.getByRole("button", { name: "Filter" }));
+    expect(await screen.findByText("2m studied")).toBeTruthy();
+
+    await act(async () => { releaseStaleRequest(); await Promise.resolve(); await Promise.resolve(); });
+    expect(screen.queryByText("1m studied")).toBeNull();
+    expect(screen.getByText("2026-12-02")).toBeTruthy();
   });
 
   it("requires an explicit recovery choice for an unfinished session", async () => {

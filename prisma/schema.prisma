@@ -32,6 +32,7 @@ model StudySession {
 
   @@index([status, startedAt])
   @@index([status, completedOn])
+  @@index([status, completedOn, endedAt, id])
 }
 
 model StudySessionCheckpoint {
@@ -45,4 +46,23 @@ model StudySessionCheckpoint {
   session StudySession @relation(fields: [sessionId], references: [id], onDelete: Restrict)
 
   @@unique([sessionId, sequence])
+}
+
+model LegacyStatisticsBaseline {
+  id           String                       @id @default("legacy-json-v1") @db.VarChar(64)
+  sourceSha256 String                       @unique @db.Char(64)
+  totalSessions Int
+  cutoverOn    DateTime                     @db.Date
+  importedAt   DateTime                     @default(now()) @db.Timestamptz(3)
+  dailyCounts  LegacyStatisticsDailyCount[]
+}
+
+model LegacyStatisticsDailyCount {
+  baselineId String                  @db.VarChar(64)
+  date       DateTime                @db.Date
+  sessions   Int
+  baseline   LegacyStatisticsBaseline @relation(fields: [baselineId], references: [id], onDelete: Restrict)
+
+  @@id([baselineId, date])
+  @@index([date])
 }

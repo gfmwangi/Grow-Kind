@@ -3,6 +3,7 @@ import "../timer-core.js";
 import "../session-api.js";
 import SettingsCard from "./components/SettingsCard.jsx";
 import StatsCard from "./components/StatsCard.jsx";
+import SessionHistoryCard from "./components/SessionHistoryCard.jsx";
 import TimerCard from "./components/TimerCard.jsx";
 import useStudySession from "./use-study-session.js";
 
@@ -53,6 +54,22 @@ export default function App() {
   const audioContext = useRef(null);
   const actionPending = useRef(false);
   const initializedSessionId = useRef(null);
+
+  const loadProgress = useCallback(async () => {
+    try {
+      const today = getLocalDateKey();
+      const loadedStats = await window.GrowKindSessionApi.getStudyStatistics({
+        from: today, to: today
+      });
+      setStats(loadedStats);
+      const discrepancy = loadedStats.historicalBaseline?.discrepancy || 0;
+      setStatsMessage(discrepancy
+        ? `Counts combine preserved historical totals and PostgreSQL sessions. Actual study time is tracked from the PostgreSQL cutover; legacy durations are unavailable. The historical count discrepancy is ${discrepancy}.`
+        : "Counts combine preserved historical totals and PostgreSQL sessions. Actual study time is tracked from the PostgreSQL cutover; legacy durations are unavailable.");
+    } catch {
+      setStatsMessage("Could not load progress. Check that the statistics service is available.");
+    }
+  }, []);
 
   timerRef.current = timer;
 
@@ -119,6 +136,7 @@ export default function App() {
         }
         setCompletionFailed(false);
         setTimerNote("Study session completed and saved. Choose what you would like to do next.");
+        void loadProgress();
       } catch (error) {
         setCompletionFailed(true);
         setTimerNote("Completion could not be confirmed. Your last saved session state is preserved. Retry by starting the completion check again.");
@@ -128,23 +146,7 @@ export default function App() {
     }
   };
 
-  useEffect(() => {
-    let isMounted = true;
-    fetch(`/api/stats?date=${getLocalDateKey()}`)
-      .then((response) => {
-        if (!response.ok) throw new Error("Could not load session totals.");
-        return response.json();
-      })
-      .then((loadedStats) => {
-        if (!isMounted) return;
-        setStats(loadedStats);
-        setStatsMessage("These legacy totals are stored in a server-side JSON file. PostgreSQL study sessions are not included yet.");
-      })
-      .catch(() => {
-        if (isMounted) setStatsMessage("Could not load totals. Check that the app is running.");
-      });
-    return () => { isMounted = false; };
-  }, []);
+  useEffect(() => { void loadProgress(); }, [loadProgress]);
 
   async function toggleTimer() {
     if (!studySession.ready || studySession.busy || actionPending.current || completionPending) return;
@@ -356,6 +358,7 @@ export default function App() {
           />
           <aside className="side-column" aria-label="Session details and timer settings">
             <StatsCard stats={stats} message={statsMessage} />
+            <SessionHistoryCard />
             <SettingsCard
               studyMinutes={studyDraft}
               breakMinutes={breakDraft}

@@ -1,6 +1,6 @@
 # Grow Kind — Phase 3.1 Study Session Data Design
 
-**Status:** Approved in Phase 3.1; backend implementation completed in Phases 3.2 and 3.3; React timer integration completed in Phase 3.4. This document preserves the original proposal and records subsequent implementation status.
+**Status:** Approved in Phase 3.1; lifecycle backend implemented in Phases 3.2 and 3.3; React timer integrated in Phase 3.4; statistics/history APIs and React views plus legacy-baseline migration/import tooling prepared in Phase 3.5. The migration is unapplied and import is unexecuted pending separate authorization.
 
 ## 1. Purpose and scope
 
@@ -16,9 +16,9 @@ The backend retains `GET /api/health`, `GET /api/stats`, and `POST /api/sessions
 
 Individual study-session records are persisted in PostgreSQL using the Prisma schema and migration. The backend exposes start, current-session retrieval, pause, resume/recovery, checkpoint, completion, and abandonment operations. It calculates active duration on the server, uses checkpoint operation IDs and version checks, and enforces one unfinished session per deployment.
 
-The React frontend now uses the lifecycle API for study-session records and can recover an unfinished server-side session after a refresh. The smooth countdown remains browser state, while the server-confirmed duration and status are authoritative. The frontend continues to read aggregate counts from the legacy JSON endpoint; these totals do not include PostgreSQL lifecycle records and must not be treated as a history of individual sessions.
+The React frontend uses the lifecycle API for study-session records and can recover an unfinished server-side session after a refresh. The smooth countdown remains browser state, while the server-confirmed duration and status are authoritative. Phase 3.5 adds frontend views backed by the PostgreSQL statistics and history APIs. The statistics view combines preserved legacy counts and completed PostgreSQL records, while study time and individual history include only PostgreSQL records. These views require the unapplied migration and imported baseline before they can load successfully.
 
-The legacy aggregate API contract remains unchanged. No historical JSON totals have been imported, and no statistics cutover has been implemented. PostgreSQL lifecycle records and JSON aggregate totals remain separate. The Phase 3.4 frontend records a study completion only through the lifecycle API and does not also call the legacy aggregate completion endpoint.
+The legacy aggregate API remains JSON-backed by default. Phase 3.5 adds a PostgreSQL baseline schema and an explicit `GROW_KIND_STATISTICS_SOURCE=postgres` compatibility mode for `GET /api/stats`; in that mode, `POST /api/sessions` returns `410 Gone`. The migration is not applied, historical totals have not been imported, and compatibility mode has not been enabled. The React frontend records study completion only through the lifecycle API and does not call the legacy aggregate completion endpoint.
 
 ## 3. Session lifecycle and state transitions
 
@@ -43,7 +43,7 @@ A reset after starting must first preserve the current attempt as abandoned. An 
 
 ## 4. Implemented Prisma model and database constraints
 
-The following model is implemented in `prisma/schema.prisma` and generated into the ignored `generated/prisma` directory. The applied migration is `prisma/migrations/20261217161142_init_study_sessions/migration.sql`.
+The lifecycle model is implemented in `prisma/schema.prisma` and generated into the ignored `generated/prisma` directory. The applied lifecycle migration is `prisma/migrations/20261217161142_init_study_sessions/migration.sql`. The Phase 3.5 aggregate-baseline models are also in the schema; their prepared migration is not applied.
 
 ```prisma
 enum StudySessionStatus {
@@ -82,6 +82,25 @@ model StudySessionCheckpoint {
   session             StudySession @relation(fields: [sessionId], references: [id], onDelete: Restrict)
 
   @@unique([sessionId, sequence])
+}
+
+model LegacyStatisticsBaseline {
+  id            String                       @id @default("legacy-json-v1") @db.VarChar(64)
+  sourceSha256  String                       @unique @db.Char(64)
+  totalSessions Int
+  cutoverOn     DateTime                     @db.Date
+  importedAt    DateTime                     @default(now()) @db.Timestamptz(3)
+  dailyCounts   LegacyStatisticsDailyCount[]
+}
+
+model LegacyStatisticsDailyCount {
+  baselineId String                   @db.VarChar(64)
+  date       DateTime                 @db.Date
+  sessions   Int
+  baseline   LegacyStatisticsBaseline @relation(fields: [baselineId], references: [id], onDelete: Restrict)
+
+  @@id([baselineId, date])
+  @@index([date])
 }
 ```
 
@@ -231,7 +250,7 @@ Before any future migration:
 5. Import the historical totals once into separate aggregate storage in PostgreSQL, using a fixed import key and source checksum so a retry cannot import twice. Preserve the overall total separately from daily counts.
 6. Verify imported all-time and per-date values against the source and retain the source backup until the migration is accepted. Make the imported aggregate read-only after verification.
 
-A future `LegacySessionAggregate` table can store one imported overall total, the daily map or normalized date/count rows, an import key, source checksum, and import timestamp.
+A `LegacyStatisticsBaseline` row stores the imported overall total, source checksum, cutover date, and import timestamp. Related `LegacyStatisticsDailyCount` rows preserve each date/count value independently. These actual Prisma models are defined in `prisma/schema.prisma`; the Phase 3.5 migration creates them and adds the completed-history index.
 
 It must remain separate from `StudySession`. New records must not overwrite or be added into the historical baseline during import.
 
@@ -239,7 +258,7 @@ The legacy JSON file is excluded from Git, so migration must use the actual depl
 
 ## 9. Statistics rules
 
-The rules below describe the future statistics cutover. Currently, `GET /api/stats` reads only the legacy JSON aggregates. It does not query PostgreSQL, and historical totals have not been imported.
+The Phase 3.5 statistics service implements the rules below. `GET /api/stats` continues to read the legacy JSON by default; its opt-in PostgreSQL mode and the new statistics endpoint require the migration and baseline import, neither of which has been applied/executed in this change.
 
 - **All-time completed sessions** = imported historical overall count + count of `StudySession` rows with `status = COMPLETED`.
 - **Daily completed sessions for date D** = imported historical daily count for D + count of `COMPLETED` rows with `completedOn = D`.
@@ -250,9 +269,9 @@ The rules below describe the future statistics cutover. Currently, `GET /api/sta
 
 During cutover, a completed session must be recorded in exactly one place: either through the existing aggregate API or through the individual-session workflow. The frontend must not call both for one completion.
 
-Preserve the old API contract until a separate implementation decision defines compatibility and cutover behavior.
+`GET /api/study-sessions/statistics` combines the baseline and completed PostgreSQL records. `GET /api/study-sessions/history` returns only completed PostgreSQL rows with stable cursor pagination. The UI requests these new endpoints. For compatibility, `GET /api/stats` keeps the legacy response fields by default; `GROW_KIND_STATISTICS_SOURCE=postgres` switches its source after migration/import and makes `POST /api/sessions` return `410 Gone`. The cutover setting remains off in this change.
 
-## 10. API capabilities and remaining frontend work
+## 10. API capabilities and frontend integration
 
 The backend lifecycle API is implemented under `/api/study-sessions`:
 
@@ -269,7 +288,7 @@ There is no endpoint to retrieve an arbitrary session by ID. The existing `/api/
 
 Phase 3.4 integrates the React timer with these lifecycle endpoints. The frontend offers explicit recovery, surfaces pending and failed saves, reconciles uncertain pause, resume, and completion outcomes against the current server session before retrying, and uses backend-calculated duration and status as the completion authority. It does not call the legacy aggregate completion API for the same session.
 
-The implemented frontend checkpoint cadence is 15 seconds. The final statistics cutover policy remains future work.
+The implemented frontend checkpoint cadence is 15 seconds. The statistics/history frontend integration and API behavior are implemented, but the schema migration and baseline import must be completed before deployment can use them. The legacy JSON endpoint remains the default compatibility source until that authorized cutover.
 
 ## 11. Edge cases and failure handling
 
@@ -297,7 +316,7 @@ The service and routes implement the backend persistence and error behavior desc
 
 ### Backend implementation
 
-The following backend capabilities are implemented. Unit tests cover the lifecycle service and API behavior. Real PostgreSQL integration tests are defined in `backend/integration/study-sessions-postgres.js` and run separately against the guarded test database.
+The lifecycle backend capabilities below are implemented. Unit tests cover lifecycle service and API behavior. Real PostgreSQL lifecycle tests are defined in `backend/integration/study-sessions-postgres.js` and run separately against the guarded test database. Phase 3.5 also defines a separate guarded statistics integration test, which requires the new migration and has not been run because the migration remains unapplied.
 
 1. Starting creates a persisted `IN_PROGRESS` row. The partial unique index rejects another unfinished session for the deployment. Start retries reuse the same ID.
 2. Pause, resume, checkpoint, completion, and abandonment update the same row using backend timestamps and optimistic version checks.
@@ -307,7 +326,7 @@ The following backend capabilities are implemented. Unit tests cover the lifecyc
 6. Invalid input, stale versions, invalid transitions, missing records, and storage failures return the documented API errors. Storage failures do not report unpersisted changes as successful.
 7. The deployment-wide unfinished-session constraint and its scope under the current single-learner assumption are enforced in PostgreSQL.
 
-### React integration and remaining data cutover
+### React integration and statistics implementation
 
 Phase 3.4 implements the following frontend criteria:
 
@@ -317,15 +336,15 @@ Phase 3.4 implements the following frontend criteria:
 4. The local countdown cannot declare completion. The UI waits for server status and resumes from server-confirmed remaining duration if completion is premature.
 5. Uncertain pause, resume, and completion outcomes are reconciled against current server state before retrying with a fresh version where applicable.
 
-The following remain future work:
+The following Phase 3.5 code is implemented but requires the unapplied migration and import before use:
 
-1. Integrate PostgreSQL session records into progress totals through a separately reviewed statistics cutover. The React frontend currently reads only legacy JSON-backed totals and does not call both completion APIs.
-2. Import legacy JSON totals only after backup and review. Preserve overall and daily values independently, and do not fabricate individual historical rows.
-3. Keep the existing aggregate API behavior compatible until that cutover is reviewed and implemented.
+1. PostgreSQL stores the legacy overall count separately from date-keyed counts. Statistics add these aggregates to completed PostgreSQL sessions; duration uses persisted PostgreSQL active time only; history contains only individual PostgreSQL rows.
+2. The importer creates and checksum-verifies a byte-for-byte backup, validates the full JSON shape, reports discrepancies without changing values, and imports transactionally and idempotently. It has not been executed.
+3. `GET /api/stats` remains JSON-backed by default. The explicit PostgreSQL compatibility setting preserves its count fields and retires the legacy write route only after cutover. Neither this setting nor database cutover has been enabled here.
 
 ## 13. Explicitly deferred functionality
 
-- Legacy JSON historical-data migration and statistics cutover.
+- Applying the prepared migration and executing the legacy JSON baseline import after separate authorization.
 - Authentication, user accounts, learner isolation, cross-device synchronization, and account relationships.
 - Study tasks, subjects, goals, notes, analytics, collaboration, and AI features.
 - Break-session records, count-up timers, and configurable session cycles.
