@@ -130,6 +130,7 @@ Grow-Kind/
 |   |   |   |-- StatsCard.jsx
 |   |   |   `-- TimerCard.jsx
 |   |   |-- App.jsx
+|   |   |-- use-study-session.js
 |   |   `-- main.jsx
 |   |-- test/
 |   |   |-- react-app.test.jsx
@@ -190,11 +191,12 @@ The entry point is `frontend/src/main.jsx`, which mounts `App.jsx`.
 - Saving study and break durations in browser Local Storage.
 - Saving the sound preference in browser Local Storage.
 - Generating a notification sound through the Web Audio API.
-- Fetching session statistics from the backend.
-- Sending a completed study session to the backend.
+- Loading the current unfinished study session and offering explicit recovery choices.
+- Starting, pausing, resuming, checkpointing, completing, and abandoning individual study sessions through the PostgreSQL-backed lifecycle API.
+- Loading session totals from the legacy JSON-backed statistics API. PostgreSQL lifecycle completions are not included in those totals yet.
 - Rendering the all-time and daily session totals.
 
-`TimerCard.jsx`, `StatsCard.jsx`, and `SettingsCard.jsx` render the timer, progress totals, and settings. The countdown uses an end timestamp and recalculates remaining time; its interval triggers display updates but is not the sole source of elapsed-time measurement. `timer-core.js` retains the tested timer state transitions and duplicate-submission guard. `session-api.js` keeps the existing POST request format.
+`TimerCard.jsx`, `StatsCard.jsx`, and `SettingsCard.jsx` render the timer, progress totals, and settings. `use-study-session.js` coordinates lifecycle API requests, recovery, checkpoints, and reconciliation after uncertain mutation outcomes. A 15-second checkpoint schedule records active progress. The countdown uses an end timestamp for smooth display only; server-confirmed active duration and lifecycle status determine whether a study session is complete. `timer-core.js` retains the tested local timer transitions. `session-api.js` contains helpers for the existing REST contracts, including the legacy aggregate endpoint.
 
 ### 4.3 Browser storage
 
@@ -294,16 +296,16 @@ Individual lifecycle records and checkpoint receipts are stored in PostgreSQL. P
 4. The backend returns the all-time and requested-day counts.
 5. The frontend updates the progress display.
 
-**Recording a completed study session**
+**Recording an individual study session**
 
-1. The timer reaches the end of a study phase.
-2. The frontend sends `POST /api/sessions` with a JSON date value.
-3. Express validates the date.
-4. The backend reads the existing statistics, increments the overall and daily counts, and writes the updated JSON file.
-5. The backend returns the updated counts.
-6. The frontend refreshes the displayed totals.
+1. On startup, the frontend requests `GET /api/study-sessions/current` and offers an explicit resume or abandon choice if an unfinished record exists.
+2. Starting a study phase creates a PostgreSQL-backed record through `POST /api/study-sessions`; pause, resume, and periodic checkpoint operations update it through versioned lifecycle routes.
+3. When the local countdown reaches zero, the frontend asks the backend to complete the record. The backend's active-time calculation is authoritative; a premature request returns the confirmed session and remaining duration.
+4. Uncertain mutation outcomes are reconciled against the current server session before a versioned retry. Completion and checkpoint retries use the API's idempotency behavior.
+5. Breaks remain in the browser and start only after the learner chooses a phase.
+6. The React frontend continues to load progress totals from `GET /api/stats`. It does not call the JSON-backed `POST /api/sessions` when completing a PostgreSQL-backed session, so the two stores remain independent until the planned statistics cutover.
 
-The current frontend still uses the legacy aggregate endpoint and displays a message if the save fails. It has not yet been integrated with the individual lifecycle API; that remains a later phase. The lifecycle API reports success only after the corresponding database transaction commits.
+The lifecycle API reports success only after the corresponding database transaction commits. When an API operation fails, the frontend preserves the last confirmed server state and presents a retry message.
 
 ## 6. Confirmed technology decisions
 
@@ -532,4 +534,4 @@ Keep the current implementation, accepted decisions, and future proposals clearl
 
 ---
 
-**Architecture summary:** Grow Kind has a React/Vite study timer served in production by Node.js/Express. Express exposes the existing JSON aggregate API and a separate Prisma-backed PostgreSQL API for individual study-session lifecycles. The frontend still uses the legacy aggregate API; PostgreSQL records are not included in those totals. Legacy data migration and frontend lifecycle integration remain later work.
+**Architecture summary:** Grow Kind has a React/Vite study timer served in production by Node.js/Express. Express exposes the existing JSON aggregate API and a separate Prisma-backed PostgreSQL API for individual study-session lifecycles. The frontend uses PostgreSQL for study-session lifecycle operations and still reads progress totals from the legacy JSON API; PostgreSQL records are not included in those totals. Legacy data migration and statistics cutover remain later work.

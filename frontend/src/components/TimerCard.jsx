@@ -2,8 +2,9 @@ import React from "react";
 
 const RING_CIRCUMFERENCE = 2 * Math.PI * 88;
 
-export default function TimerCard({ timer, timerNote, retryVisible, onToggle, onReset, onContinue, onRetry }) {
+export default function TimerCard({ timer, timerNote, sessionFeedback, completionPending, completionFailed, completionConfirmed, controlsDisabled, recoverySession, allowStudyTransition, onToggle, onReset, onContinue, onRetryComplete, onRecover, onAbandon }) {
   const phaseName = timer.phase === "study" ? "Study session" : "Break time";
+  const phaseComplete = Boolean(timer.completion) && (timer.completion.phase === "break" || completionConfirmed);
   const progress = timer.phaseLengthSeconds > 0
     ? timer.remainingSeconds / timer.phaseLengthSeconds
     : 0;
@@ -17,13 +18,13 @@ export default function TimerCard({ timer, timerNote, retryVisible, onToggle, on
           <p className="eyebrow">FOCUS CYCLE</p>
           <h2 id="timer-heading">One thing at a time.</h2>
         </div>
-        <span className="phase-badge">{timer.completion ? `${phaseName} complete` : phaseName}</span>
+        <span className="phase-badge">{phaseComplete ? `${phaseName} complete` : phaseName}</span>
       </div>
 
       <div
         className="timer-display"
         role="timer"
-        aria-label={timer.completion ? `${phaseName} complete` : `${formatSpokenTime(timer.remainingSeconds)} remaining in ${phaseName.toLowerCase()}`}
+        aria-label={phaseComplete ? `${phaseName} complete` : `${formatSpokenTime(timer.remainingSeconds)} remaining in ${phaseName.toLowerCase()}`}
         aria-live="off"
       >
         <svg className="progress-ring" viewBox="0 0 200 200" aria-hidden="true">
@@ -39,8 +40,12 @@ export default function TimerCard({ timer, timerNote, retryVisible, onToggle, on
         <div className="timer-readout">
           <span className="timer-time">{formattedTime}</span>
           <span className="timer-caption">
-            {timer.completion
+            {phaseComplete
               ? `${phaseName} complete`
+              : completionPending
+                ? "Confirming saved study time"
+                : completionFailed
+                  ? "Completion needs retry"
               : timer.isRunning
                 ? timer.phase === "study" ? "Stay with this task" : "Take a moment to recharge"
                 : timer.hasStarted ? "Timer paused" : "Ready when you are"}
@@ -49,31 +54,40 @@ export default function TimerCard({ timer, timerNote, retryVisible, onToggle, on
       </div>
 
       <div className="timer-controls">
-        {!timer.completion && (
-          <button className="button button-primary" type="button" onClick={onToggle}>
+        {!phaseComplete && !completionPending && !completionFailed && !recoverySession && (
+          <button className="button button-primary" type="button" onClick={onToggle} disabled={controlsDisabled}>
             {timer.isRunning ? "Pause" : timer.hasStarted ? "Resume" : "Start session"}
           </button>
         )}
-        <button className="button button-secondary" type="button" onClick={onReset}>Reset</button>
+        {!recoverySession && <button className="button button-secondary" type="button" onClick={onReset} disabled={controlsDisabled}>Reset</button>}
       </div>
 
-      {timer.completion && (
+      {recoverySession && (
         <div className="timer-controls completion-actions">
-          <button className="button button-primary" type="button" onClick={() => onContinue(timer.completion.phase === "study" ? "break" : "study")}>
+          <button className="button button-primary" type="button" onClick={onRecover} disabled={controlsDisabled}>Resume saved session</button>
+          <button className="button button-secondary" type="button" onClick={onAbandon} disabled={controlsDisabled}>Abandon saved session</button>
+        </div>
+      )}
+
+      {phaseComplete && (
+        <div className="timer-controls completion-actions">
+          {allowStudyTransition && <button className="button button-primary" type="button" onClick={() => onContinue(timer.completion.phase === "study" ? "break" : "study")} disabled={controlsDisabled}>
             {timer.completion.phase === "study" ? "Start a break" : "Start studying"}
-          </button>
-          <button className="button button-secondary" type="button" onClick={() => onContinue(timer.completion.phase)}>
+          </button>}
+          {allowStudyTransition && <button className="button button-secondary" type="button" onClick={() => onContinue(timer.completion.phase)} disabled={controlsDisabled}>
             {timer.completion.phase === "study" ? "Study again" : "Take another break"}
-          </button>
-          {retryVisible && (
-            <button className="button button-secondary retry-save" type="button" onClick={onRetry}>
-              Retry saving
-            </button>
-          )}
+          </button>}
+        </div>
+      )}
+
+      {completionFailed && (
+        <div className="timer-controls completion-actions">
+          <button className="button button-secondary retry-save" type="button" onClick={onRetryComplete} disabled={controlsDisabled}>Retry completion check</button>
         </div>
       )}
 
       <p className="timer-note" role="status" aria-live="polite">{timerNote}</p>
+      {sessionFeedback && <p className="timer-note" role="status" aria-live="polite">{sessionFeedback}</p>}
     </section>
   );
 }

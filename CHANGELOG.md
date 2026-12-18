@@ -16,6 +16,9 @@ Grow Kind is under active development. Until the first formal release, entries a
 
 ### Added
 - A Prisma-backed PostgreSQL API for starting, recovering, pausing, resuming, checkpointing, completing, and abandoning individual study sessions.
+- React timer integration with the PostgreSQL-backed study-session lifecycle API, including explicit recovery, server-confirmed completion, and retry reconciliation after uncertain network outcomes.
+- Automatic 15-second active-time checkpoints while a study session is running.
+- Clear separation between PostgreSQL-backed study-session records and the legacy JSON-backed aggregate statistics, which remain unchanged pending the Phase 3.5 cutover.
 - Transactional checkpoint receipts, optimistic version checks, server-calculated active duration, and a deployment-wide single unfinished-session constraint.
 - Isolated in-memory lifecycle API tests covering idempotency, concurrency, recovery, duration validation, and transaction rollback.
 - Real PostgreSQL integration tests for persisted lifecycle operations, concurrency, and transaction rollback.
@@ -32,6 +35,7 @@ Grow Kind is under active development. Until the first formal release, entries a
 
 ### Changed
 - Documented the new lifecycle API while preserving the existing JSON-backed aggregate statistics endpoints and their response contract.
+- Connected the React study timer to the existing session lifecycle API without changing its request or response contract.
 - Updated the architecture documentation to describe the split between legacy JSON aggregates and Prisma-backed individual session records.
 - Updated the build to generate the local Prisma client before building the frontend.
 - Established **Grow Kind** as the product name while retaining the existing GitHub repository name `Grow-Kind`.

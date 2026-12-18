@@ -1,136 +1,357 @@
 import React from "react";
 import { act, fireEvent, render, screen } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import App from "../src/App.jsx";
 
-function jsonResponse(body, ok = true) {
-  return { ok, status: ok ? 200 : 500, json: async () => body };
+function response(body, status = 200) {
+  return { ok: status >= 200 && status < 300, status, json: async () => body };
 }
 
-function installFetch({ postSession = async () => jsonResponse({ totalSessions: 1, todaySessions: 1 }, true), stats = { totalSessions: 4, todaySessions: 2 } } = {}) {
-  const fetchMock = vi.fn(async (url) => {
-    if (url.startsWith("/api/stats")) return jsonResponse(stats);
-    return postSession();
+function sessionDto(overrides = {}) {
+  return {
+    id: "2a0767c2-87cf-42f9-9f5a-84fca4ddc410",
+    status: "IN_PROGRESS",
+    plannedDurationSeconds: 60,
+    actualDurationSeconds: 0,
+    activeDurationRemainderMilliseconds: 0,
+    actualDurationMilliseconds: 0,
+    activeSegmentStartedAt: "2026-12-18T08:00:00.000Z",
+    startedAt: "2026-12-18T08:00:00.000Z",
+    endedAt: null,
+    completedOn: null,
+    version: 0,
+    checkpointSequence: 0,
+    ...overrides
+  };
+}
+
+function installApi({ current = null, completeFailureOnce = false, failCurrentReadAfterLostCompletion = false, durationNotMetOnce = false, pauseFailureOnce = false, resumeFailureOnce = false, checkpointFailureOnce = false, abandonFailureOnce = false, failCurrentReadAfterLostAbandon = false, holdFirstCheckpoint = false } = {}) {
+  let session = current;
+  let completionFailed = false;
+  let currentReadFailed = false;
+  let durationRejected = false;
+  let pauseFailed = false;
+  let resumeFailed = false;
+  let checkpointFailed = false;
+  let abandonFailed = false;
+  let abandonCurrentReadFailed = false;
+  let checkpointResponseRelease;
+  const checkpointReceipts = new Map();
+  let abandonmentTransitions = 0;
+  const calls = [];
+  const fetchMock = vi.fn(async (url, options = {}) => {
+    const method = options.method || "GET";
+    const body = options.body ? JSON.parse(options.body) : {};
+    calls.push({ url, method, body });
+    if (url.startsWith("/api/stats")) return response({ totalSessions: 8, todaySessions: 3 });
+    if (url === "/api/study-sessions/current") {
+      if (failCurrentReadAfterLostAbandon && abandonFailed && !abandonCurrentReadFailed) {
+        abandonCurrentReadFailed = true;
+        throw new TypeError("current session read unavailable after abandonment");
+      }
+      if (failCurrentReadAfterLostCompletion && completionFailed && !currentReadFailed) {
+        currentReadFailed = true;
+        throw new TypeError("current session read unavailable");
+      }
+      return response({ session: session?.status === "IN_PROGRESS" ? session : null });
+    }
+    if (url === "/api/study-sessions" && method === "POST") {
+      session = sessionDto({
+        id: body.id,
+        plannedDurationSeconds: body.plannedDurationSeconds,
+        activeSegmentStartedAt: "2026-12-18T08:00:00.000Z"
+      });
+      return response({ session, replayed: false }, 201);
+    }
+    const action = url.match(/\/api\/study-sessions\/[^/]+\/([^/]+)$/)?.[1];
+    if (action === "pause") {
+      session = { ...session, activeSegmentStartedAt: null, version: session.version + 1 };
+      if (pauseFailureOnce && !pauseFailed) { pauseFailed = true; throw new TypeError("pause response lost"); }
+      return response({ session, replayed: false });
+    }
+    if (action === "resume") {
+      session = { ...session, activeSegmentStartedAt: "2026-12-18T08:01:00.000Z", version: session.version + 1 };
+      if (resumeFailureOnce && !resumeFailed) { resumeFailed = true; throw new TypeError("resume response lost"); }
+      return response({ session, replayed: false });
+    }
+    if (action === "checkpoints") {
+      if (checkpointReceipts.has(body.operationId)) return response({ session, replayed: true, checkpoint: checkpointReceipts.get(body.operationId) });
+      session = { ...session, actualDurationSeconds: session.actualDurationSeconds + 15, actualDurationMilliseconds: session.actualDurationMilliseconds + 15000, checkpointSequence: body.expectedSequence, version: session.version + 1 };
+      const receipt = { operationId: body.operationId };
+      checkpointReceipts.set(body.operationId, receipt);
+      if (holdFirstCheckpoint && !checkpointResponseRelease) {
+        return new Promise(resolve => { checkpointResponseRelease = () => resolve(response({ session, checkpoint: receipt, replayed: false })); });
+      }
+      if (checkpointFailureOnce && !checkpointFailed) { checkpointFailed = true; throw new TypeError("checkpoint response lost"); }
+      return response({ session, checkpoint: receipt, replayed: false });
+    }
+    if (action === "complete") {
+      if (durationNotMetOnce && !durationRejected) {
+        durationRejected = true;
+        session = { ...session, actualDurationSeconds: 58, actualDurationMilliseconds: 58000, version: session.version + 1 };
+        return response({ error: "Duration is not confirmed.", code: "DURATION_NOT_MET", session, remainingMilliseconds: 2000 }, 409);
+      }
+      if (completeFailureOnce && !completionFailed) {
+        completionFailed = true;
+        session = { ...session, status: "COMPLETED", actualDurationSeconds: 60, actualDurationMilliseconds: 60000, activeSegmentStartedAt: null, endedAt: "2026-12-18T08:01:00.000Z", completedOn: body.completedOn, version: session.version + 1 };
+        throw new TypeError("network response lost");
+      }
+      if (session.status !== "COMPLETED") session = { ...session, status: "COMPLETED", actualDurationSeconds: 60, actualDurationMilliseconds: 60000, activeSegmentStartedAt: null, endedAt: "2026-12-18T08:01:00.000Z", completedOn: body.completedOn, version: session.version + 1 };
+      return response({ session, replayed: completionFailed });
+    }
+    if (action === "abandon") {
+      const replayed = session.status === "ABANDONED";
+      if (!replayed) {
+        session = { ...session, status: "ABANDONED", activeSegmentStartedAt: null, version: session.version + 1 };
+        abandonmentTransitions += 1;
+      }
+      if (abandonFailureOnce && !abandonFailed) { abandonFailed = true; throw new TypeError("abandon response lost"); }
+      return response({ session, replayed });
+    }
+    throw new Error("Unexpected request: " + method + " " + url);
   });
   vi.stubGlobal("fetch", fetchMock);
-  return fetchMock;
+  return { fetchMock, calls, getSession: () => session, getAbandonmentTransitions: () => abandonmentTransitions, releaseCheckpoint: () => checkpointResponseRelease?.() };
 }
 
-async function completeOneMinuteStudySession() {
-  const startButton = screen.getByRole("button", { name: "Start session" });
-  fireEvent.click(startButton);
-  await act(async () => {
-    vi.setSystemTime(Date.now() + 60_000);
-    vi.advanceTimersByTime(250);
-  });
-}
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  window.localStorage.clear();
+});
 
-describe("React study timer", () => {
-  it("renders controls and loads the existing session statistics", async () => {
-    installFetch();
+describe("React study timer with persisted sessions", () => {
+  it("renders, loads legacy JSON totals, and describes their separate storage", async () => {
+    installApi();
     render(<App />);
-
+    expect(await screen.findByText("These legacy totals are stored in a server-side JSON file. PostgreSQL study sessions are not included yet.")).toBeTruthy();
     expect(screen.getByRole("heading", { name: "One thing at a time." })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Start session" })).toBeTruthy();
-    expect(screen.getByLabelText("Study minutes")).toBeTruthy();
-    await screen.findByText("Your totals are stored in a file on the app server.");
-    expect(screen.getByText("4")).toBeTruthy();
-    expect(screen.getByText("2")).toBeTruthy();
+    expect(screen.getByText("8")).toBeTruthy();
+    expect(screen.getByText("3")).toBeTruthy();
   });
 
-  it("supports pause, resume, reset, and manual phase changes", async () => {
-    window.localStorage.setItem("studyTimerSettings", JSON.stringify({ studyMinutes: 1, breakMinutes: 1 }));
-    installFetch();
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-12-17T12:00:00"));
+  it("requires an explicit recovery choice for an unfinished session", async () => {
+    installApi({ current: sessionDto({ actualDurationSeconds: 21, actualDurationMilliseconds: 21000, version: 2, checkpointSequence: 1 }) });
     render(<App />);
+    expect(await screen.findByRole("button", { name: "Resume saved session" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Abandon saved session" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Start session" })).toBeNull();
+  });
+
+  it("abandons an active study session through reset", async () => {
+    window.localStorage.setItem("studyTimerSettings", JSON.stringify({ studyMinutes: 1, breakMinutes: 1 }));
+    const { calls, getSession, getAbandonmentTransitions } = installApi();
+    render(<App />);
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    fireEvent.click(screen.getByRole("button", { name: "Start session" }));
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+
+    fireEvent.click(screen.getByRole("button", { name: "Reset" }));
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+
+    expect(getSession().status).toBe("ABANDONED");
+    expect(getAbandonmentTransitions()).toBe(1);
+    expect(calls.filter(call => call.url.endsWith("/abandon"))).toHaveLength(1);
+    expect(screen.getByRole("button", { name: "Start session" })).toBeTruthy();
+  });
+
+  it("safely retries reset after an abandonment response is lost", async () => {
+    window.localStorage.setItem("studyTimerSettings", JSON.stringify({ studyMinutes: 1, breakMinutes: 1 }));
+    const { calls, getSession, getAbandonmentTransitions } = installApi({ abandonFailureOnce: true, failCurrentReadAfterLostAbandon: true });
+    render(<App />);
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    fireEvent.click(screen.getByRole("button", { name: "Start session" }));
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+
+    fireEvent.click(screen.getByRole("button", { name: "Reset" }));
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
+    expect(getSession().status).toBe("ABANDONED");
+    expect(screen.getByText("The session could not be ended. The timer and saved session state are preserved; retry reset when connected.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Reset" })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Reset" }));
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
+
+    expect(calls.filter(call => call.url.endsWith("/abandon"))).toHaveLength(2);
+    expect(getAbandonmentTransitions()).toBe(1);
+    expect(getSession().status).toBe("ABANDONED");
+    expect(screen.getByRole("button", { name: "Start session" })).toBeTruthy();
+  });
+
+  it("abandons a recovered unfinished session using recovery discard semantics", async () => {
+    const callsAndApi = installApi({ current: sessionDto({ actualDurationMilliseconds: 12000, version: 2, checkpointSequence: 1 }) });
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Abandon saved session" }));
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+
+    const abandonment = callsAndApi.calls.find(call => call.url.endsWith("/abandon"));
+    expect(abandonment.body.discardUncheckpointed).toBe(true);
+    expect(callsAndApi.getSession().status).toBe("ABANDONED");
+    expect(callsAndApi.getAbandonmentTransitions()).toBe(1);
+    expect(screen.getByRole("button", { name: "Start session" })).toBeTruthy();
+  });
+
+  it("starts, pauses, resumes, completes, then waits for manual phase selection", async () => {
+    window.localStorage.setItem("studyTimerSettings", JSON.stringify({ studyMinutes: 1, breakMinutes: 1 }));
+    const { calls, getSession } = installApi();
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-18T08:00:00"));
+    render(<App />);
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
 
     fireEvent.click(screen.getByRole("button", { name: "Start session" }));
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
     expect(screen.getByRole("button", { name: "Pause" })).toBeTruthy();
-    await act(async () => {
-      vi.setSystemTime(Date.now() + 15_000);
-      vi.advanceTimersByTime(250);
-    });
+    expect(calls.some(call => call.url === "/api/study-sessions" && call.method === "POST")).toBe(true);
+
     fireEvent.click(screen.getByRole("button", { name: "Pause" }));
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
     expect(screen.getByRole("button", { name: "Resume" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Resume" }));
-
-    await act(async () => {
-      vi.setSystemTime(Date.now() + 45_000);
-      vi.advanceTimersByTime(250);
-    });
-    expect(screen.getByText("Study session complete and saved. Choose what you would like to do next.")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Start a break" })).toBeTruthy();
-    expect(screen.getByRole("timer").getAttribute("aria-label")).toBe("Study session complete");
-
-    fireEvent.click(screen.getByRole("button", { name: "Start a break" }));
-    expect(screen.getByRole("timer").getAttribute("aria-label")).toBe("1 minute remaining in break time");
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
     expect(screen.getByRole("button", { name: "Pause" })).toBeTruthy();
+
     await act(async () => {
       vi.setSystemTime(Date.now() + 60_000);
       vi.advanceTimersByTime(250);
       await Promise.resolve();
+      await Promise.resolve();
     });
-    expect(screen.getByText("Break complete. Choose what you would like to do next.")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Start studying" })).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Start studying" }));
-    expect(screen.getByRole("timer").getAttribute("aria-label")).toBe("1 minute remaining in study session");
-    fireEvent.click(screen.getByRole("button", { name: "Reset" }));
-    expect(screen.getByRole("timer").getAttribute("aria-label")).toBe("1 minute remaining in study session");
+    expect(screen.getByRole("button", { name: "Start a break" })).toBeTruthy();
+    expect(getSession().status).toBe("COMPLETED");
+    expect(screen.getByText("Study session completed and saved. Choose what you would like to do next.")).toBeTruthy();
+    expect(calls.filter(call => call.url === "/api/sessions").length).toBe(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "Start a break" }));
+    expect(screen.getByRole("timer").getAttribute("aria-label")).toBe("1 minute remaining in break time");
   });
 
-  it("saves settings and sound preferences in local storage", () => {
-    installFetch();
+  it("reconciles a lost completion response through the current-session endpoint", async () => {
+    window.localStorage.setItem("studyTimerSettings", JSON.stringify({ studyMinutes: 1, breakMinutes: 1 }));
+    const { calls, getSession } = installApi({ completeFailureOnce: true, failCurrentReadAfterLostCompletion: true });
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-18T08:00:00"));
     render(<App />);
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    fireEvent.click(screen.getByRole("button", { name: "Start session" }));
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    await act(async () => {
+      vi.setSystemTime(Date.now() + 60_000);
+      vi.advanceTimersByTime(250);
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getByRole("button", { name: "Retry completion check" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Retry completion check" }));
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
+    expect(screen.getByRole("button", { name: "Start a break" })).toBeTruthy();
+    expect(getSession().status).toBe("COMPLETED");
+    const completionCalls = calls.filter(call => call.url.endsWith("/complete"));
+    expect(completionCalls).toHaveLength(2);
+    expect(completionCalls[0].body.expectedVersion).toBe(completionCalls[1].body.expectedVersion);
+    expect(calls.some(call => call.url === "/api/study-sessions/current")).toBe(true);
+    expect(calls.every(call => call.url !== "/api/sessions")).toBe(true);
+  });
 
+  it("reconciles uncertain pause and resume responses before deciding whether to retry", async () => {
+    installApi({ pauseFailureOnce: true, resumeFailureOnce: true });
+    vi.useFakeTimers();
+    render(<App />);
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    fireEvent.click(screen.getByRole("button", { name: "Start session" }));
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    fireEvent.click(screen.getByRole("button", { name: "Pause" }));
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
+    expect(screen.getByRole("button", { name: "Resume" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Resume" }));
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
+    expect(screen.getByRole("button", { name: "Pause" })).toBeTruthy();
+  });
+
+  it("continues from the server-confirmed remaining duration when local time reaches zero early", async () => {
+    window.localStorage.setItem("studyTimerSettings", JSON.stringify({ studyMinutes: 1, breakMinutes: 1 }));
+    const { calls, getSession } = installApi({ durationNotMetOnce: true });
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-18T08:00:00"));
+    render(<App />);
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    fireEvent.click(screen.getByRole("button", { name: "Start session" }));
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    await act(async () => {
+      vi.setSystemTime(Date.now() + 60_000);
+      vi.advanceTimersByTime(250);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getByRole("timer").getAttribute("aria-label")).toBe("2 seconds remaining in study session");
+    expect(screen.queryByRole("button", { name: "Start a break" })).toBeNull();
+    expect(getSession().status).toBe("IN_PROGRESS");
+    expect(calls.some(call => call.url.endsWith("/complete"))).toBe(true);
+  });
+
+  it("reuses the same checkpoint operation ID after a lost checkpoint response", async () => {
+    const { calls, getSession } = installApi({ checkpointFailureOnce: true });
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-18T08:00:00"));
+    render(<App />);
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    fireEvent.click(screen.getByRole("button", { name: "Start session" }));
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    await act(async () => {
+      vi.advanceTimersByTime(15_000);
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const requests = calls.filter(call => call.url.endsWith("/checkpoints"));
+    expect(requests).toHaveLength(2);
+    expect(requests[0].body.operationId).toBe(requests[1].body.operationId);
+    expect(getSession().checkpointSequence).toBe(1);
+    expect(getSession().actualDurationMilliseconds).toBe(15000);
+  });
+
+  it("does not start another scheduled checkpoint while one is still in progress", async () => {
+    const { calls, releaseCheckpoint } = installApi({ holdFirstCheckpoint: true });
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-18T08:00:00"));
+    render(<App />);
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    fireEvent.click(screen.getByRole("button", { name: "Start session" }));
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+
+    await act(async () => {
+      vi.advanceTimersByTime(15_000);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(calls.filter(call => call.url.endsWith("/checkpoints"))).toHaveLength(1);
+
+    await act(async () => {
+      vi.advanceTimersByTime(15_000);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(calls.filter(call => call.url.endsWith("/checkpoints"))).toHaveLength(1);
+
+    await act(async () => {
+      releaseCheckpoint();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+  });
+
+  it("keeps timer settings and sound preferences in local storage", async () => {
+    installApi();
+    render(<App />);
     fireEvent.change(screen.getByLabelText("Study minutes"), { target: { value: "40" } });
     fireEvent.change(screen.getByLabelText("Break minutes"), { target: { value: "8" } });
     fireEvent.click(screen.getByRole("button", { name: "Save timer lengths" }));
     expect(window.localStorage.getItem("studyTimerSettings")).toBe(JSON.stringify({ studyMinutes: 40, breakMinutes: 8 }));
-    expect(screen.getByText("Timer lengths saved. The current timer has been reset.")).toBeTruthy();
-    expect(screen.getByRole("timer").getAttribute("aria-label")).toBe("40 minutes remaining in study session");
-
     const soundButton = screen.getByRole("button", { name: "Sound on" });
     fireEvent.click(soundButton);
     expect(window.localStorage.getItem("studyTimerSoundEnabled")).toBe("false");
-  });
-
-  it("offers retry after a failed save and submits a completion at most once successfully", async () => {
-    window.localStorage.setItem("studyTimerSettings", JSON.stringify({ studyMinutes: 1, breakMinutes: 1 }));
-    let postAttempts = 0;
-    let resolveRetry;
-    const fetchMock = installFetch({
-      postSession: async () => {
-        postAttempts += 1;
-        if (postAttempts === 1) return jsonResponse({ error: "temporary failure" }, false);
-        return new Promise((resolve) => { resolveRetry = resolve; });
-      },
-      stats: { totalSessions: 0, todaySessions: 0 }
-    });
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-12-17T12:00:00"));
-    render(<App />);
-    await act(async () => { await Promise.resolve(); });
-    expect(screen.getByText("Your totals are stored in a file on the app server.")).toBeTruthy();
-
-    await completeOneMinuteStudySession();
-    await act(async () => { await Promise.resolve(); });
-    const retryButton = screen.getByRole("button", { name: "Retry saving" });
-    expect(screen.getByText("Study session complete, but it could not be saved. Choose Retry saving or continue.")).toBeTruthy();
-    expect(postAttempts).toBe(1);
-
-    fireEvent.click(retryButton);
-    fireEvent.click(retryButton);
-    expect(screen.getByText("Study session complete. Saving your session...")).toBeTruthy();
-    expect(postAttempts).toBe(2);
-    await act(async () => {
-      resolveRetry(jsonResponse({ totalSessions: 1, todaySessions: 1 }));
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    expect(screen.getByText("Study session complete and saved. Choose what you would like to do next.")).toBeTruthy();
-    expect(screen.getAllByText("1")).toHaveLength(2);
-    expect(screen.queryByRole("button", { name: "Retry saving" })).toBeNull();
-    expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 });

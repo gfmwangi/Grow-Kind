@@ -2,7 +2,8 @@
 
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { postCompletedSession } = require("../session-api");
+const sessionApi = require("../session-api");
+const { postCompletedSession, getCurrentStudySession, startStudySession, pauseStudySession, resumeStudySession, checkpointStudySession, completeStudySession, abandonStudySession, SessionApiError } = sessionApi;
 
 test("completed session request preserves the existing API contract", async () => {
   let request;
@@ -32,4 +33,52 @@ test("failed session request rejects instead of returning success data", async (
     /Could not save the completed session/
   );
   assert.equal(responseBodyRead, false);
+});
+
+test("study-session helpers preserve the documented lifecycle paths and JSON bodies", async () => {
+  const requests = [];
+  const fetchImpl = async (url, options) => {
+    requests.push({ url, options });
+    return { ok: true, status: 200, json: async () => ({ session: { id: "session-id" } }) };
+  };
+
+  await getCurrentStudySession(fetchImpl);
+  await startStudySession("session-id", 1500, fetchImpl);
+  await pauseStudySession("session-id", 2, fetchImpl);
+  await resumeStudySession("session-id", 3, true, fetchImpl);
+  await checkpointStudySession("session-id", "operation-id", 4, 4, fetchImpl);
+  await completeStudySession("session-id", 5, "2026-12-18", fetchImpl);
+  await abandonStudySession("session-id", 6, true, fetchImpl);
+
+  assert.deepEqual(requests.map(({ url, options }) => [url, options.method]), [
+    ["/api/study-sessions/current", "GET"],
+    ["/api/study-sessions", "POST"],
+    ["/api/study-sessions/session-id/pause", "POST"],
+    ["/api/study-sessions/session-id/resume", "POST"],
+    ["/api/study-sessions/session-id/checkpoints", "POST"],
+    ["/api/study-sessions/session-id/complete", "POST"],
+    ["/api/study-sessions/session-id/abandon", "POST"]
+  ]);
+  assert.deepEqual(requests.slice(1).map(({ options }) => JSON.parse(options.body)), [
+    { id: "session-id", plannedDurationSeconds: 1500 },
+    { expectedVersion: 2 },
+    { expectedVersion: 3, recover: true },
+    { operationId: "operation-id", expectedSequence: 4, expectedVersion: 4 },
+    { expectedVersion: 5, completedOn: "2026-12-18" },
+    { expectedVersion: 6, discardUncheckpointed: true }
+  ]);
+});
+
+test("lifecycle errors retain status, code, and server reconciliation details", async () => {
+  await assert.rejects(
+    getCurrentStudySession(async () => ({
+      ok: false,
+      status: 409,
+      json: async () => ({ error: "Reload session.", code: "VERSION_CONFLICT", session: { version: 4 } })
+    })),
+    error => error instanceof SessionApiError
+      && error.status === 409
+      && error.code === "VERSION_CONFLICT"
+      && error.payload.session.version === 4
+  );
 });
