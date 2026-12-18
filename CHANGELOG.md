@@ -15,6 +15,12 @@ Grow Kind is under active development. Until the first formal release, entries a
 ## [Unreleased]
 
 ### Added
+- A Prisma-backed PostgreSQL API for starting, recovering, pausing, resuming, checkpointing, completing, and abandoning individual study sessions.
+- Transactional checkpoint receipts, optimistic version checks, server-calculated active duration, and a deployment-wide single unfinished-session constraint.
+- Isolated in-memory lifecycle API tests covering idempotency, concurrency, recovery, duration validation, and transaction rollback.
+- Real PostgreSQL integration tests for persisted lifecycle operations, concurrency, and transaction rollback.
+- Fail-closed integration-test database validation that permits only `grow_kind_test` on a loopback host and refuses development or redirected database targets.
+- Documentation for the dedicated test database workflow, including sequential execution, pre-applied migrations, and cleanup of only test-created records.
 - Project documentation for the product specification, vision, roadmap, architecture, and architecture decisions.
 - A study timer with configurable study and break durations.
 - Manual transitions between completed study and break phases.
@@ -25,6 +31,9 @@ Grow Kind is under active development. Until the first formal release, entries a
 - File-based persistence for recorded study-session statistics.
 
 ### Changed
+- Documented the new lifecycle API while preserving the existing JSON-backed aggregate statistics endpoints and their response contract.
+- Updated the architecture documentation to describe the split between legacy JSON aggregates and Prisma-backed individual session records.
+- Updated the build to generate the local Prisma client before building the frontend.
 - Established **Grow Kind** as the product name while retaining the existing GitHub repository name `Grow-Kind`.
 - Established the Git workflow using focused feature branches, `develop` for integration, and `main` for stable releases.
 - Migrated the frontend to React and Vite while retaining Express for the existing JSON API and production static-file delivery.

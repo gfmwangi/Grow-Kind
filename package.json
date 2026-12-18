@@ -11,8 +11,14 @@
     "start": "node backend/server.js",
     "dev": "node --watch backend/server.js",
     "dev:frontend": "vite --config vite.config.js",
+    "prisma:generate": "prisma generate --config prisma7.config.ts",
+    "predev": "npm run prisma:generate",
+    "prestart": "npm run prisma:generate",
+    "prebuild": "npm run prisma:generate",
     "build": "vite build --config vite.config.js",
-    "test": "npm run build && node --test && vitest run --config vite.config.js"
+    "test": "npm run build && node --test && vitest run --config vite.config.js",
+    "pretest:integration": "npm run prisma:generate",
+    "test:integration": "node --test --test-concurrency=1 backend/integration/study-sessions-postgres.js"
   },
   "dependencies": {
     "@prisma/adapter-pg": "^7.10.1",
@@ -20,13 +26,13 @@
     "dotenv": "^18.0.10",
     "express": "4.22.3",
     "pg": "^8.23.1",
+    "prisma": "^7.10.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },
   "devDependencies": {
     "@testing-library/react": "^16.3.3",
     "jsdom": "^31.3.0",
-    "prisma": "^7.10.1",
     "vite": "^8.4.4",
     "vitest": "^5.1.2"
   },
