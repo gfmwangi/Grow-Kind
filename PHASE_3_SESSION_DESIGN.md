@@ -1,26 +1,30 @@
 # Grow Kind — Phase 3.1 Study Session Data Design
 
-**Status:** Proposed technical design; no database or API changes are implemented by this document.
+**Status:** Approved in Phase 3.1 and implemented in the backend during Phases 3.2 and 3.3. This document preserves the original proposal and records its current implementation status.
 
 ## 1. Purpose and scope
 
-This document designs the data model and lifecycle needed for Grow Kind to retain individual study attempts, including completed, unfinished, and abandoned sessions. It covers reliable active-time accounting, recovery after browser interruption, duplicate request protection, and preservation of existing aggregate statistics.
+This document defines the data model and lifecycle needed for Grow Kind to retain individual study attempts, including completed, unfinished, and abandoned sessions. It covers reliable active-time accounting, recovery after browser interruption, duplicate-request protection, and preservation of existing aggregate statistics.
 
-The design follows the current JavaScript, React/Vite, Node.js/Express, REST/JSON stack. PostgreSQL and Prisma are approved future technologies, but neither is installed or integrated. This is a design only; implementing the schema, database, API, or timer changes requires a later approved phase.
+The original proposal preceded implementation and followed the JavaScript, React/Vite, Node.js/Express, and REST/JSON stack. PostgreSQL and Prisma 7 are now integrated for the individual study-session lifecycle API. The backend model, migration, service, and routes described in this document were implemented in Phases 3.2 and 3.3. React has not yet been connected to those lifecycle routes. Frontend recovery and lifecycle controls, as well as the statistics cutover, remain future work.
 
-No user-account relationship is proposed. Under the current single-learner product assumption, each deployment may have only one unfinished `IN_PROGRESS` study session at a time, including a paused session. Records are not isolated among multiple learners using the same server. Revisit this deployment-wide restriction when accounts and user isolation are introduced.
+No user-account relationship is included in this phase. Under the current single-learner product assumption, each deployment may have only one unfinished `IN_PROGRESS` study session at a time, including a paused session. Records are not isolated among multiple learners using the same server. This deployment-wide restriction must be revisited when accounts and user isolation are introduced.
 
 ## 2. Current implementation and limitations
 
-The current backend exposes `GET /api/health`, `GET /api/stats`, and `POST /api/sessions`. The POST accepts `{ "date": "YYYY-MM-DD" }` and increments an overall count and a per-date count in `backend/data/sessions.json`. The file path can be overridden by `GROW_KIND_DATA_FILE`; the file is excluded from Git. `GET /api/stats` returns those aggregate counts. The React frontend submits a completed study session, not a start, pause, resume, or abandon event.
+The backend retains `GET /api/health`, `GET /api/stats`, and `POST /api/sessions`. The POST endpoint accepts `{ "date": "YYYY-MM-DD" }` and increments an overall count and a per-date count in `backend/data/sessions.json`. The file path can be overridden by `GROW_KIND_DATA_FILE`, and the data file is excluded from Git. `GET /api/stats` returns these legacy aggregate counts.
 
-There are currently no individual session records, session identifiers, statuses, active-time totals, browser recovery workflow, or server-side idempotency keys. A browser refresh loses the in-memory timer state. The current API cannot distinguish two attempts or determine how long a learner was actively studying. The current session count must not be treated as a history of individual sessions.
+Individual study-session records are persisted in PostgreSQL using the Prisma schema and migration. The backend exposes start, current-session retrieval, pause, resume/recovery, checkpoint, completion, and abandonment operations. It calculates active duration on the server, uses checkpoint operation IDs and version checks, and enforces one unfinished session per deployment.
 
-The existing API contract remains unchanged during this design phase. Later implementation must define a deliberate cutover so each new completed session contributes to statistics exactly once, whether it is recorded through the current aggregate endpoint or the future individual-session workflow.
+The React frontend still uses the legacy aggregate endpoint. It does not yet call the lifecycle API or recover a persisted session after a refresh. Its timer state is still held in memory and is therefore lost on refresh. The aggregate counts do not include PostgreSQL lifecycle records and must not be treated as a history of individual sessions.
+
+The legacy aggregate API contract remains unchanged. No historical JSON totals have been imported, and no statistics cutover has been implemented. PostgreSQL lifecycle records and JSON aggregate totals remain separate. Frontend integration must define a deliberate cutover so that one completed session is not recorded through both workflows.
 
 ## 3. Session lifecycle and state transitions
 
-The status enum has three values: `IN_PROGRESS`, `COMPLETED`, and `ABANDONED`. Pausing does not add a fourth status: a paused attempt remains `IN_PROGRESS` with no active segment timestamp.
+The implemented backend status enum has three values: `IN_PROGRESS`, `COMPLETED`, and `ABANDONED`.
+
+Pausing does not introduce a fourth status. A paused attempt remains `IN_PROGRESS`, but its `activeSegmentStartedAt` timestamp is cleared. The following table describes the backend lifecycle behavior. Connecting these operations to the React timer remains future work.
 
 | Event | Result |
 | --- | --- |
@@ -28,16 +32,18 @@ The status enum has three values: `IN_PROGRESS`, `COMPLETED`, and `ABANDONED`. P
 | Learner pauses | Keep `IN_PROGRESS`; add the active segment to accumulated active time and clear `activeSegmentStartedAt`. |
 | Learner resumes | Keep the same record and set `activeSegmentStartedAt` to the server's current time. |
 | Study duration is completed | Add the final active segment; set `COMPLETED`, `endedAt`, and `completedOn`; clear `activeSegmentStartedAt`. |
-| Learner resets/stops an already-started study attempt | Add the active time known at the stop request; set `ABANDONED` and `endedAt`; clear `activeSegmentStartedAt`. |
+| Learner resets or stops an already-started study attempt | Add the active time known at the stop request; set `ABANDONED` and `endedAt`; clear `activeSegmentStartedAt`. |
 | Learner resets before starting | Create no record. |
 | A break starts, pauses, completes, or is abandoned | Do not create a study-session record in this phase. |
 | Browser interruption is detected on return | Offer resume or abandon for the single existing `IN_PROGRESS` record. Do not count time since its last saved checkpoint. |
 
-`COMPLETED` and `ABANDONED` are terminal states. A terminal record is not reset or reused for another attempt; a later study attempt gets a new ID. A reset after starting must first preserve the current attempt as abandoned. An active session remains `IN_PROGRESS` while paused, so a later browser visit can offer the same resume-or-abandon choice. Starting a new attempt is rejected until the deployment's existing `IN_PROGRESS` record is completed or abandoned.
+`COMPLETED` and `ABANDONED` are terminal states. A terminal record is not reset or reused for another attempt; a later study attempt receives a new ID.
 
-## 4. Proposed Prisma model
+A reset after starting must first preserve the current attempt as abandoned. An active session remains `IN_PROGRESS` while paused, so a later browser visit can offer the same resume-or-abandon choice. Starting a new attempt is rejected until the deployment's existing `IN_PROGRESS` record is completed or abandoned.
 
-The following JavaScript-project Prisma schema is a starting point for a later implementation. It is not installed or generated now.
+## 4. Implemented Prisma model and database constraints
+
+The following model is implemented in `prisma/schema.prisma` and generated into the ignored `generated/prisma` directory. The applied migration is `prisma/migrations/20261217161142_init_study_sessions/migration.sql`.
 
 ```prisma
 enum StudySessionStatus {
@@ -47,53 +53,55 @@ enum StudySessionStatus {
 }
 
 model StudySession {
-  id                       String             @id @default(uuid()) @db.Uuid
-  startedAt                DateTime           @default(now()) @db.Timestamptz(3)
-  endedAt                  DateTime?          @db.Timestamptz(3)
-  plannedDurationSeconds   Int
-  actualDurationSeconds    Int                @default(0)
-  activeDurationRemainderMilliseconds Int      @default(0)
-  activeSegmentStartedAt   DateTime?          @db.Timestamptz(3)
-  status                   StudySessionStatus @default(IN_PROGRESS)
-  completedOn              DateTime?          @db.Date
-  version                  Int                @default(0)
-  checkpointSequence       Int                @default(0)
-  createdAt                DateTime           @default(now()) @db.Timestamptz(3)
-  updatedAt                DateTime           @updatedAt @db.Timestamptz(3)
-  checkpoints              StudySessionCheckpoint[]
+  id                                  String             @id @default(uuid()) @db.Uuid
+  startedAt                           DateTime           @default(now()) @db.Timestamptz(3)
+  endedAt                             DateTime?          @db.Timestamptz(3)
+  plannedDurationSeconds              Int
+  actualDurationSeconds               Int                @default(0)
+  activeDurationRemainderMilliseconds Int                @default(0)
+  activeSegmentStartedAt              DateTime?          @db.Timestamptz(3)
+  status                              StudySessionStatus @default(IN_PROGRESS)
+  completedOn                         DateTime?          @db.Date
+  version                             Int                @default(0)
+  checkpointSequence                  Int                @default(0)
+  createdAt                           DateTime           @default(now()) @db.Timestamptz(3)
+  updatedAt                           DateTime           @updatedAt @db.Timestamptz(3)
+  checkpoints                         StudySessionCheckpoint[]
 
   @@index([status, startedAt])
   @@index([status, completedOn])
 }
 
 model StudySessionCheckpoint {
-  operationId     String       @id @db.Uuid
-  sessionId       String       @db.Uuid
-  sequence        Int
+  operationId         String       @id @db.Uuid
+  sessionId           String       @db.Uuid
+  sequence            Int
   accruedMilliseconds Int
-  checkpointAt    DateTime     @db.Timestamptz(3)
-  resultingVersion Int
-  session         StudySession @relation(fields: [sessionId], references: [id], onDelete: Restrict)
+  checkpointAt        DateTime     @db.Timestamptz(3)
+  resultingVersion    Int
+  session             StudySession @relation(fields: [sessionId], references: [id], onDelete: Restrict)
 
   @@unique([sessionId, sequence])
 }
 ```
 
-Field rationale:
+### Field rationale
 
 - `id` is a stable UUID and the primary key. The client should generate it once for a start operation and reuse it on retries, preventing duplicate starts after a lost response.
 - `startedAt`, `endedAt`, `activeSegmentStartedAt`, `createdAt`, and `updatedAt` are PostgreSQL timestamp-with-time-zone values. The server owns lifecycle timestamps.
 - `plannedDurationSeconds` snapshots the study duration at start, so later preference changes cannot change an existing attempt's target.
 - `actualDurationSeconds` stores only accumulated active time, not wall-clock time. It starts at zero and cannot be negative.
-- `activeDurationRemainderMilliseconds` preserves the sub-second part of accumulated active time when a segment is checkpointed, paused, completed, or abandoned. Together with `actualDurationSeconds`, it prevents each pause/checkpoint from rounding away time. It must remain from 0 through 999.
-- `activeSegmentStartedAt` is set only while actively studying. It is cleared on pause, completion, abandonment, or recovery. A non-null value identifies an active segment that may have an uncheckpointed tail.
+- `activeDurationRemainderMilliseconds` preserves the sub-second part of accumulated active time when a segment is checkpointed, paused, completed, or abandoned. Together with `actualDurationSeconds`, it prevents each pause or checkpoint from rounding away time. It must remain between 0 and 999.
+- `activeSegmentStartedAt` is set while actively studying. It is cleared on pause, completion, and abandonment. During recovery, the stale segment is discarded and a new active segment is started using the server timestamp. A non-null value identifies an active segment that may contain an uncheckpointed tail.
 - `status` is the agreed three-value PostgreSQL enum.
 - `completedOn` records the learner's browser-local calendar date, validated by the backend and set only on completion. It is stored as a PostgreSQL `DATE`, separately from the authoritative server timestamp `endedAt`.
 - `version` supports optimistic concurrency. Every accepted mutation increments it; stale clients cannot overwrite a newer pause, resume, checkpoint, or terminal transition.
-- `checkpointSequence` persists checkpoint ordering. Each checkpoint also has a `StudySessionCheckpoint` receipt whose UUID operation ID is unique, and which records its sequence, accrued milliseconds, timestamp, and resulting session version. Retaining receipts lets the backend recognize a retried checkpoint even if later checkpoints have already been processed.
+- `checkpointSequence` persists checkpoint ordering. Each checkpoint also has a `StudySessionCheckpoint` receipt whose UUID operation ID is unique. The receipt records its sequence, accrued milliseconds, timestamp, and resulting session version. Retaining receipts lets the backend recognize a retried checkpoint even if later checkpoints have already been processed.
 - `createdAt` and `updatedAt` support audit and ordering needs without adding an account or task relationship.
 
-The Prisma schema language does not express the deployment-wide partial uniqueness rule. Add this PostgreSQL index in the future SQL migration:
+### Database constraints
+
+The Prisma schema language does not express the deployment-wide partial uniqueness rule. The applied PostgreSQL migration adds this index:
 
 ```sql
 CREATE UNIQUE INDEX "StudySession_one_in_progress_per_deployment"
@@ -101,9 +109,11 @@ ON "StudySession" ("status")
 WHERE "status" = 'IN_PROGRESS';
 ```
 
-All unfinished sessions, including paused ones, use the same `IN_PROGRESS` enum value, so this partial unique index permits at most one such row per deployment. If session ownership is later added, replace the global invariant with an equivalent partial unique index scoped to the account or learner ID. Update Prisma schema documentation and migration tests at that time.
+All unfinished sessions, including paused ones, use the same `IN_PROGRESS` enum value. Therefore, this partial unique index permits at most one such row per deployment.
 
-The migration should add SQL `CHECK` constraints because the Prisma model alone does not express all cross-field invariants:
+If session ownership is later added, replace the global invariant with an equivalent partial unique index scoped to the account or learner ID.
+
+The applied migration adds SQL `CHECK` constraints because the Prisma model alone does not express all cross-field invariants:
 
 - `plannedDurationSeconds > 0` and `actualDurationSeconds >= 0`.
 - `activeDurationRemainderMilliseconds >= 0 AND activeDurationRemainderMilliseconds < 1000`.
@@ -114,40 +124,94 @@ The migration should add SQL `CHECK` constraints because the Prisma model alone 
 - `COMPLETED` rows have `actualDurationSeconds * 1000 + activeDurationRemainderMilliseconds >= plannedDurationSeconds * 1000`.
 - `checkpointSequence >= 0`.
 
-`StudySessionCheckpoint.operationId` is unique by its primary key, and `@@unique([sessionId, sequence])` prevents repeated sequence numbers. Keep creation of the receipt and increment of the session's sequence in the same transaction; application-level transaction logic ensures there are no gaps.
+`StudySessionCheckpoint.operationId` is unique through its primary key, and `@@unique([sessionId, sequence])` prevents repeated sequence numbers. Creation of the receipt and increment of the session's sequence must remain in the same transaction. The application-level transaction logic ensures that these operations are atomic.
 
-Do not constrain actual duration to be at most planned duration: scheduler delays and checkpoint timing can produce small overages. The completion transition should require the accumulated active time, including the final segment, to meet the planned duration. A later product decision may define how early timer completion or clock anomalies are handled.
+Do not constrain actual duration to be at most planned duration. Scheduler delays and checkpoint timing can produce small overages. The completion transition should require the accumulated active time, including the final segment, to meet the planned duration.
+
+Completion is governed by server-calculated active duration. The backend remains authoritative if the client clock differs.
 
 ## 5. Active-time calculation and checkpoint strategy
 
-Use a server-acknowledged checkpoint about every 15 seconds while a study attempt is running. Each checkpoint request carries a new UUID `operationId`, the expected `checkpointSequence`, and expected `version`. At an accepted checkpoint, the backend calculates elapsed milliseconds from the persisted `activeSegmentStartedAt` to the server's checkpoint time, adds the saved remainder, adds each whole second to `actualDurationSeconds`, stores the new remainder modulo 1,000 in `activeDurationRemainderMilliseconds`, and advances the segment marker to the server checkpoint time. In one database transaction it also increments `checkpointSequence` and `version`, and creates a `StudySessionCheckpoint` receipt containing the operation ID, sequence, accrued milliseconds, checkpoint time, and resulting version. This carries fractional time across checkpoints and pauses without repeatedly rounding it away.
+The backend accepts server-acknowledged checkpoint requests. The original design recommends a checkpoint about every 15 seconds while a study attempt is running. Automatic checkpoint scheduling from the React frontend has not yet been implemented.
 
-If a response is lost after the transaction commits, retry the same `operationId`. The backend looks up that ID in `StudySessionCheckpoint` and returns the stored receipt without accruing the interval again, even if later checkpoints have been accepted. If an ID is unknown, the backend accepts it only when its sequence and expected version match the current session; otherwise it rejects the stale request. Keep optimistic version checks even with operation IDs: IDs prevent duplicate application, while versions prevent conflicting concurrent writes.
+Each checkpoint request carries:
 
-The timer display can continue to use a local monotonic clock between server acknowledgements, but the persisted accumulated duration is authoritative. Do not add time merely because `endedAt - startedAt` is large. Paused time and browser-closed time must never be inferred from wall-clock duration.
+- A new UUID `operationId`.
+- The expected `checkpointSequence`.
+- The expected `version`.
 
-On a successfully persisted pause, completion, or intentional stop, the backend accrues the current active segment through the operation's server timestamp, updates whole seconds and the remainder, and clears the active marker in the same transaction. The front end must not present a study attempt as durably started until the start request succeeds. If persistence or checkpointing fails, show clear feedback and do not silently claim unpersisted state or time has been saved.
+At an accepted checkpoint, the backend calculates elapsed milliseconds from the persisted `activeSegmentStartedAt` to the server's checkpoint time. It adds the saved remainder, adds each whole second to `actualDurationSeconds`, stores the new remainder modulo 1,000 in `activeDurationRemainderMilliseconds`, and advances the segment marker to the server checkpoint time.
 
-The backend's accumulated active duration is authoritative for completion. When the frontend countdown reaches zero, it may display a pending completion state and request completion, but it must not mark the session complete or increment statistics based only on its local clock. The backend adds the final active segment using server time and compares `actualDurationSeconds * 1000 + activeDurationRemainderMilliseconds` with `plannedDurationSeconds * 1000`. If the backend has not yet confirmed the planned duration, it keeps the record `IN_PROGRESS`, returns the authoritative duration and version, and the frontend continues or waits for the remaining confirmed time before retrying completion. Only a successful backend transition to `COMPLETED` is shown as saved and counted.
+In one database transaction, the backend also increments `checkpointSequence` and `version`, and creates a `StudySessionCheckpoint` receipt containing the operation ID, sequence, accrued milliseconds, checkpoint time, and resulting version.
 
-The most recent successful checkpoint is the durable recovery boundary. The uncheckpointed tail can be lost if the browser or network disappears. With a 15-second cadence, expected lost progress is at most approximately one interval plus scheduling/network delay, but background timer throttling or a long outage can make the interval longer. The UI should disclose checkpoint/save failure rather than promise exact recovery. Offline session synchronization is not included in this phase.
+This carries fractional time across checkpoints and pauses without repeatedly rounding it away.
+
+### Checkpoint retries and concurrency
+
+If a response is lost after the transaction commits, the client must retry the same `operationId`. The backend looks up that ID in `StudySessionCheckpoint` and returns the stored receipt without accruing the interval again, even if later checkpoints have been accepted.
+
+If an operation ID is unknown, the backend accepts it only when its sequence and expected version match the current session. Otherwise, it rejects the stale request.
+
+Keep optimistic version checks even with operation IDs. Operation IDs prevent duplicate application, while versions prevent conflicting concurrent writes.
+
+### Active-time authority
+
+The timer display can continue to use a local monotonic clock between server acknowledgements, but the persisted accumulated duration is authoritative.
+
+Do not add time merely because `endedAt - startedAt` is large. Paused time and browser-closed time must never be inferred from wall-clock duration.
+
+On a successfully persisted pause, completion, or intentional stop, the backend accrues the current active segment through the operation's server timestamp, updates whole seconds and the remainder, and clears the active marker in the same transaction.
+
+The frontend must not present a study attempt as durably started until the start request succeeds. If persistence or checkpointing fails, it must show clear feedback and must not silently claim that unpersisted state or time has been saved.
+
+The backend's accumulated active duration is authoritative for completion. When the frontend countdown reaches zero, it may display a pending completion state and request completion, but it must not mark the session complete or increment statistics based only on its local clock.
+
+The backend adds the final active segment using server time and compares:
+
+`actualDurationSeconds * 1000 + activeDurationRemainderMilliseconds`
+
+with:
+
+`plannedDurationSeconds * 1000`.
+
+If the backend has not yet confirmed the planned duration, it keeps the record `IN_PROGRESS` and returns the authoritative duration and version. The frontend must continue or wait for the remaining confirmed time before retrying completion.
+
+Only a successful backend transition to `COMPLETED` is shown as saved and counted.
+
+### Recovery boundary and progress loss
+
+The most recent successful checkpoint is the durable recovery boundary. The uncheckpointed tail can be lost if the browser or network disappears.
+
+With a 15-second cadence, expected lost progress is at most approximately one interval plus scheduling and network delay. However, background timer throttling or a long outage can make the interval longer.
+
+The UI should disclose checkpoint or save failure rather than promise exact recovery. Offline session synchronization is not included in this phase.
 
 ## 6. Browser interruption and recovery
 
-Do not rely on `beforeunload`, `pagehide`, or other browser-close events; they are not guaranteed to run. Recovery relies on already persisted records and regular server checkpoints.
+Do not rely on `beforeunload`, `pagehide`, or other browser-close events. They are not guaranteed to run. Recovery relies on already persisted records and regular server checkpoints.
 
-On application startup, request the deployment's single unfinished `IN_PROGRESS` session, if present. Present a clear choice to resume or abandon; do not automatically resume. When resuming, the server clears the stale active segment without adding time since the last successful checkpoint, then starts a new active segment at server time. This means time while the browser was closed is excluded. When abandoning after an interruption, preserve the session and its checkpointed duration, and do not add the unknown interval after the last checkpoint.
+The backend implements retrieval of the deployment's current unfinished session and a recovery resume operation.
 
-If the browser was simply paused, `activeSegmentStartedAt` is already null. Resuming starts a new segment on the same record; abandoning ends that record. Recovery actions must be conditional on the current `version` so a stale tab cannot resume or abandon a session already changed in another tab. The deployment-wide partial unique index prevents a second unfinished session from being created during recovery or from another tab.
+On application startup, the future frontend integration should request that session, if present, and present a clear choice to resume or abandon. It must not automatically resume.
 
-The backend remains the source of truth. The session UUID may be kept in browser storage to locate the current attempt, but local storage is only a locator/cache, not proof that the session exists or that time elapsed. Since there are no accounts, the design does not provide private cross-device recovery or learner separation.
+When resuming with recovery enabled, the server discards the stale active segment without adding time since the last successful checkpoint. It then starts a new active segment at server time. This means time while the browser was closed is excluded.
+
+When abandoning after an interruption, the frontend should use `discardUncheckpointed: true` to preserve the checkpointed duration without adding the unknown interval. The React frontend does not yet perform this startup or recovery flow.
+
+If the browser was simply paused, `activeSegmentStartedAt` is already null. Resuming starts a new segment on the same record; abandoning ends that record.
+
+Recovery actions must be conditional on the current `version` so a stale tab cannot resume or abandon a session already changed in another tab. The deployment-wide partial unique index prevents a second unfinished session from being created during recovery or from another tab.
+
+The backend remains the source of truth. The session UUID may be kept in browser storage to locate the current attempt, but local storage is only a locator or cache, not proof that the session exists or that time elapsed.
+
+Since there are no accounts, the design does not provide private cross-device recovery or learner separation.
 
 ## 7. Duplicate-request and data-integrity rules
 
 - Reuse the same UUID when retrying a start request. A repeated start with that ID returns the existing session and never creates a second row.
-- Require expected `version` (or an equivalent operation token) for mutable operations. Update the row with a conditional version check inside a transaction; reject stale updates without adding time.
-- A checkpoint request includes a unique UUID `operationId`, expected `checkpointSequence`, and expected `version`. The backend first checks the persistent `StudySessionCheckpoint` receipt by operation ID; if found, it acknowledges the prior operation without applying its interval again. If not found, it accepts only the next sequence and matching version, then stores the operation ID, sequence, accrued milliseconds, checkpoint timestamp, resulting version, and session update atomically. A stale request is rejected and cannot apply time.
-- Keep checkpoint receipts for at least as long as their session records so a retry after a lost response remains recognizable. The client should still send no second checkpoint until the first is acknowledged. After an unknown operation or stale-version conflict, fetch current session state before issuing a new checkpoint.
+- Require an expected `version` or an equivalent operation token for mutable operations. Update the row with a conditional version check inside a transaction; reject stale updates without adding time.
+- A checkpoint request includes a unique UUID `operationId`, expected `checkpointSequence`, and expected `version`. The backend first checks the persistent `StudySessionCheckpoint` receipt by operation ID. If found, it acknowledges the prior operation without applying its interval again. If not found, it accepts only the next sequence and matching version, then stores the operation ID, sequence, accrued milliseconds, checkpoint timestamp, resulting version, and session update atomically. A stale request is rejected and cannot apply time.
+- Keep checkpoint receipts for at least as long as their session records so a retry after a lost response remains recognizable. The client should not send a second checkpoint until the first is acknowledged. After an unknown operation or stale-version conflict, fetch the current session state before issuing a new checkpoint.
 - Repeated completion or abandonment requests for an already terminal record return its terminal state without changing counts. Conflicting terminal transitions return a conflict response.
 - Only one accepted `IN_PROGRESS` to `COMPLETED` transition can count a row. Statistics count distinct completed rows, not requests or browser events.
 - Use server timestamps and database constraints for authoritative state. Validate duration bounds and completion date at the API boundary as well.
@@ -156,7 +220,7 @@ The backend remains the source of truth. The session UUID may be kept in browser
 
 ## 8. Historical aggregate migration strategy
 
-Do not turn old counts into individual `StudySession` rows. Their individual IDs, start/end times, durations, and statuses are unknown and must not be fabricated.
+Do not turn old counts into individual `StudySession` rows. Their individual IDs, start and end times, durations, and statuses are unknown and must not be fabricated.
 
 Before any future migration:
 
@@ -167,85 +231,106 @@ Before any future migration:
 5. Import the historical totals once into separate aggregate storage in PostgreSQL, using a fixed import key and source checksum so a retry cannot import twice. Preserve the overall total separately from daily counts.
 6. Verify imported all-time and per-date values against the source and retain the source backup until the migration is accepted. Make the imported aggregate read-only after verification.
 
-A future `LegacySessionAggregate` table can store one imported overall total, the daily map (or normalized date/count rows), an import key, source checksum, and import timestamp. It must remain separate from `StudySession`; new records must not overwrite or be added into the historical baseline during import.
+A future `LegacySessionAggregate` table can store one imported overall total, the daily map or normalized date/count rows, an import key, source checksum, and import timestamp.
+
+It must remain separate from `StudySession`. New records must not overwrite or be added into the historical baseline during import.
 
 The legacy JSON file is excluded from Git, so migration must use the actual deployment data and must not rely on a repository checkout or an assumed empty file.
 
 ## 9. Statistics rules
 
+The rules below describe the future statistics cutover. Currently, `GET /api/stats` reads only the legacy JSON aggregates. It does not query PostgreSQL, and historical totals have not been imported.
+
 - **All-time completed sessions** = imported historical overall count + count of `StudySession` rows with `status = COMPLETED`.
 - **Daily completed sessions for date D** = imported historical daily count for D + count of `COMPLETED` rows with `completedOn = D`.
 - `IN_PROGRESS` and `ABANDONED` records never contribute to completed-session counts.
-- Do not derive the legacy overall total by summing its daily map; preserve both values independently as imported.
+- Do not derive the legacy overall total by summing its daily map. Preserve both values independently as imported.
 - Count database rows, not requests. A terminal status transition is counted once regardless of retries.
-- **Recommended date policy:** use the learner's browser-local calendar date for daily statistics, consistent with the current frontend's `getLocalDateKey()` behavior. The frontend supplies the `YYYY-MM-DD` completion date when requesting completion; the backend validates the exact format and that it is a real calendar date, then stores it in `completedOn` as PostgreSQL `DATE`. `endedAt` remains the authoritative server-generated timestamp and is not derived from the browser date. The date label is stored separately because it expresses the learner-facing day bucket. Keep the existing API's omitted-date UTC fallback unchanged until a separately reviewed cutover.
+- **Recommended date policy:** use the learner's browser-local calendar date for daily statistics, consistent with the current frontend's `getLocalDateKey()` behavior. The lifecycle API accepts a `YYYY-MM-DD` completion date. The backend validates the exact format and that it is a real calendar date, then stores it in `completedOn` as PostgreSQL `DATE`. The React frontend does not yet send this lifecycle request. `endedAt` remains the authoritative server-generated timestamp and is not derived from the browser date. The date label is stored separately because it expresses the learner-facing day bucket. Keep the existing API's omitted-date UTC fallback unchanged until a separately reviewed cutover.
 
-During cutover, a completed session must be recorded in exactly one place: either by the existing aggregate API or by the individual-session workflow. The frontend must not call both for one completion. Preserve the old API contract until a separate implementation decision defines compatibility and cutover behavior.
+During cutover, a completed session must be recorded in exactly one place: either through the existing aggregate API or through the individual-session workflow. The frontend must not call both for one completion.
 
-## 10. API capabilities for later sub-phases
+Preserve the old API contract until a separate implementation decision defines compatibility and cutover behavior.
 
-These capabilities are design requirements only; do not add them in Phase 3.1:
+## 10. API capabilities and remaining frontend work
 
-- Create/start an individual session with a client-generated stable UUID and planned duration.
-- Retrieve the deployment's single unfinished session for recovery, if one exists.
-- Pause and resume the same session.
-- Persist active-time checkpoints with unique operation IDs, sequence numbers, and optimistic version checks.
-- Complete a session, setting the completion date and end time.
-- Abandon a started session, including through reset/stop.
-- Retrieve a session by ID and expose its status, planned duration, accumulated active duration, and version.
-- Update completed-session statistics to combine the separate historical aggregate with newly completed records.
+The backend lifecycle API is implemented under `/api/study-sessions`:
 
-All mutation endpoints should use JSON, validate state and input, and define conflict, not-found, validation, and storage-failure responses. Completion must be decided from backend-calculated active duration, never from the frontend countdown alone. Exact routes, payloads, authentication boundaries, and compatibility behavior belong in a later API design and implementation task. No endpoint in this list currently exists.
+- `POST /api/study-sessions` starts a session using a caller-provided UUID and planned duration. Reusing the same ID makes start retries idempotent.
+- `GET /api/study-sessions/current` retrieves the deployment's unfinished session, if any.
+- `POST /api/study-sessions/:id/pause` and `/resume` pause or resume the same record. Resume accepts recovery mode.
+- `POST /api/study-sessions/:id/checkpoints` persists an operation-ID checkpoint with sequence and version checks.
+- `POST /api/study-sessions/:id/complete` completes only when backend-calculated active duration meets the planned duration.
+- `POST /api/study-sessions/:id/abandon` abandons an unfinished session.
+
+The routes validate inputs and return validation, conflict, not-found, and storage-unavailable responses.
+
+There is no endpoint to retrieve an arbitrary session by ID. The existing `/api/stats` and `/api/sessions` routes remain JSON-backed and unchanged. No statistics aggregation or historical-data cutover is implemented.
+
+The React frontend has not been integrated with these lifecycle endpoints. Future frontend work must connect timer start, pause, resume/recovery, checkpoints, completion, and abandonment to the API. It must surface pending and failed saves, use the backend result as the completion authority, and avoid recording a completion through both the lifecycle and legacy aggregate APIs.
+
+A frontend checkpoint cadence and the final statistics cutover policy remain future decisions.
 
 ## 11. Edge cases and failure handling
 
-- **Refresh or browser close during a run:** retain the last checkpoint; on return offer resume or abandon and discard the unknown uncheckpointed tail.
+The service and routes implement the backend persistence and error behavior described below. Requirements for visible pending states, learner feedback, and retry controls remain frontend integration work.
+
+- **Refresh or browser close during a run:** retain the last checkpoint. On return, offer resume or abandon and discard the unknown uncheckpointed tail.
 - **Database or network failure during start:** no confirmed row means no timer start. Keep the ready state, show an error and retry action, and reuse the same session UUID. A retry after a committed-but-unacknowledged start returns that existing row.
-- **Failure during pause:** preserve the last confirmed server state. If the session was running, do not claim it is paused; show that the pause was not saved and allow retry. Pause takes effect only when the backend confirms it. If the browser is interrupted before confirmation, recovery uses the last checkpoint and excludes the unknown tail.
-- **Failure during resume:** preserve the last confirmed paused state and do not restart the countdown. Show an error and retry action; start the active segment only after server confirmation.
-- **Failure during a checkpoint:** retain the last confirmed accumulated duration and version, show a checkpoint/save warning, and retry using the same `operationId` and sequence. If the response was lost after commit, the persisted operation ID acknowledges it without reapplying the interval. If it was not committed and the session is interrupted, recovery discards the uncheckpointed tail.
-- **Failure during completion:** do not show `COMPLETED` or increment statistics until a server response confirms it. Preserve the last confirmed record, show a pending/error state, and retry or fetch the session. If the first request committed but its response was lost, the terminal record is returned without counting again.
-- **Failure during abandonment:** do not report the session abandoned or allow a new attempt to start until the server confirms. Keep the current `IN_PROGRESS` record as the last confirmed state and show retry feedback. A committed-but-unacknowledged abandonment is resolved by fetching the record.
-- **Frontend countdown reaches zero before backend confirmation:** keep a pending completion message; the record stays `IN_PROGRESS`. If the backend reports active duration below the plan, continue/wait for the backend-confirmed remaining duration, then retry completion. The local clock alone never completes or counts the session.
-- **Pause at or after the planned end:** the backend calculates active duration through its operation timestamp. It completes only if the planned duration is met; otherwise it preserves `IN_PROGRESS` and returns the authoritative duration and version.
-- **Reset before start:** no API call and no row.
+- **Failure during pause:** preserve the last confirmed server state. If the session was running, do not claim it is paused. Show that the pause was not saved and allow retry. Pause takes effect only when the backend confirms it. If the browser is interrupted before confirmation, recovery uses the last checkpoint and excludes the unknown tail.
+- **Failure during resume:** preserve the last confirmed paused state and do not restart the countdown. Show an error and retry action. Start the active segment only after server confirmation.
+- **Failure during a checkpoint:** retain the last confirmed accumulated duration and version, show a checkpoint or save warning, and retry using the same `operationId` and sequence. If the response was lost after commit, the persisted operation ID acknowledges it without reapplying the interval. If it was not committed and the session is interrupted, recovery discards the uncheckpointed tail.
+- **Failure during completion:** do not show `COMPLETED` or increment statistics until a server response confirms it. Preserve the last confirmed record, show a pending or error state, and retry the same completion request. If the first request committed but its response was lost, the retry returns the existing terminal state without counting the session again. If it did not commit, retrieve the current unfinished session before retrying.
+- **Failure during abandonment:** do not report the session abandoned or allow a new attempt to start until the server confirms. Keep the current `IN_PROGRESS` record as the last confirmed state and show retry feedback. If the response is lost after the request commits, retry the same `POST /api/study-sessions/:id/abandon` request with the same session ID, `expectedVersion`, and `discardUncheckpointed` value. The service returns the existing `ABANDONED` session as a replay without applying the transition again. No endpoint retrieves an arbitrary session by ID.
+- **Frontend countdown reaches zero before backend confirmation:** keep a pending completion message; the record stays `IN_PROGRESS`. If the backend reports active duration below the plan, continue or wait for the backend-confirmed remaining duration, then retry completion. The local clock alone never completes or counts the session.
+- **Pause at or after the planned end:** the backend pause operation accrues active duration and leaves the session `IN_PROGRESS` but paused. Completion still requires a separate explicit completion request, which succeeds only when the planned duration is met.
+- **Reset before start:** make no API call and create no row.
 - **Reset while running or paused:** abandon the existing row before a fresh study attempt can be started.
-- **Duration settings changed during an attempt:** the stored planned duration remains the start-time snapshot; new settings apply only to a later attempt.
+- **Duration settings changed during an attempt:** the stored planned duration remains the start-time snapshot. New settings apply only to a later attempt.
 - **Two tabs or competing start requests:** the partial unique index permits only one `IN_PROGRESS` row per deployment, and version checks permit only one mutation from a given version. A stale tab reloads the server state and stops conflicting local actions.
-- **Database unavailable:** preserve and display the last confirmed server state, never report an unpersisted transition as successful, and offer retry feedback. Offline session creation or synchronization is not supported; the frontend must not queue unconfirmed study time for later upload.
+- **Database unavailable:** preserve and display the last confirmed server state. Never report an unpersisted transition as successful, and offer retry feedback. Offline session creation or synchronization is not supported. The frontend must not queue unconfirmed study time for later upload.
 - **Malformed legacy JSON:** after taking a backup, stop migration and require manual review. Do not repair, discard, or fabricate values.
 - **Legacy total differs from daily sum:** import and preserve both independently, and report the discrepancy. Do not alter either count to reconcile them.
 - **No accounts:** do not imply that one server deployment provides separate learner histories. The one-`IN_PROGRESS`-session index is deployment-wide under the current single-learner assumption and must be revisited when account ownership is introduced.
 
-## 12. Phase 3 acceptance criteria
+## 12. Phase 3 acceptance criteria and status
 
-Before Phase 3 session recording is considered complete, tests and review should demonstrate that:
+### Backend implementation
 
-1. Starting a study timer creates one persisted `IN_PROGRESS` record; a PostgreSQL partial unique index rejects a second unfinished session for the deployment. Pausing and resuming reuse the same record.
-2. Completing updates that same row to `COMPLETED`; resetting/stopping after start updates it to `ABANDONED`; resetting before start creates no row.
-3. Break phases never create study-session rows.
-4. Active time increases only during active segments; paused and browser-closed time is excluded. Backend-calculated duration, not the local countdown, determines completion.
-5. Checkpoint retries with the same operation ID are acknowledged without reapplying their interval; optimistic version checks reject stale concurrent updates.
-6. Start, pause, resume, checkpoint, completion, and abandonment failures preserve the last confirmed state, show retry feedback, and never present unpersisted changes as successful. Offline session synchronization is absent.
-7. A refresh or browser restart discovers the single unfinished session and offers resume or abandon without automatic resumption.
-8. Resuming preserves the existing ID and accumulated checkpointed time; abandoning preserves the attempt.
-9. Only completed rows contribute to new session counts, and each completion is counted once.
-10. Historical JSON totals are imported separately and verified without creating historical session rows or changing the source before backup and approval. Malformed JSON stops for manual review; discrepancies between overall and daily counts are reported while both are preserved.
-11. All-time and daily counts combine historical totals with new completed records; daily records use the validated browser-local completion date, while `endedAt` is the server timestamp.
-12. Existing API behavior remains unchanged until a separately reviewed cutover plan is implemented.
+The following backend capabilities are implemented. Unit tests cover the lifecycle service and API behavior. Real PostgreSQL integration tests are defined in `backend/integration/study-sessions-postgres.js` and run separately against the guarded test database.
+
+1. Starting creates a persisted `IN_PROGRESS` row. The partial unique index rejects another unfinished session for the deployment. Start retries reuse the same ID.
+2. Pause, resume, checkpoint, completion, and abandonment update the same row using backend timestamps and optimistic version checks.
+3. Recovery resume discards the uncheckpointed interval from before recovery. Paused time and browser-closed time are not inferred from wall-clock session duration.
+4. Checkpoint operation IDs and the unique session/sequence constraint make retries idempotent. Session updates and receipts are transactional.
+5. Completion is rejected until backend-calculated active duration meets the planned duration. The migration enforces the lifecycle and duration invariants.
+6. Invalid input, stale versions, invalid transitions, missing records, and storage failures return the documented API errors. Storage failures do not report unpersisted changes as successful.
+7. The deployment-wide unfinished-session constraint and its scope under the current single-learner assumption are enforced in PostgreSQL.
+
+### Remaining frontend integration and data cutover
+
+These criteria are not yet met by the React application:
+
+1. Wire study timer actions to the lifecycle API, show persisted current-session recovery choices, and never start or transition based only on unconfirmed local state.
+2. Add frontend checkpoint scheduling, operation-ID retry handling, and clear feedback for pending or failed saves. Offline session synchronization remains excluded.
+3. Keep break phases outside the study-session records and map reset or stop to abandonment only after backend confirmation.
+4. Integrate completed-session display with a separately approved statistics cutover so each completion is counted once.
+5. Import legacy JSON totals only after backup and review. Preserve the overall total and daily values independently, and do not fabricate individual historical rows.
+6. Keep the existing aggregate API behavior compatible until that cutover is reviewed and implemented.
 
 ## 13. Explicitly deferred functionality
 
-- PostgreSQL setup, Prisma installation, schema migrations, and data import execution.
+- React integration with the individual lifecycle API and frontend recovery/checkpoint UX.
+- Legacy JSON historical-data migration and statistics cutover.
 - Authentication, user accounts, learner isolation, cross-device synchronization, and account relationships.
 - Study tasks, subjects, goals, notes, analytics, collaboration, and AI features.
 - Break-session records, count-up timers, and configurable session cycles.
 - Offline creation or synchronization of sessions.
-- Detailed event/audit history beyond the fields required for lifecycle and idempotency.
+- Detailed event or audit history beyond the fields required for lifecycle and idempotency.
 - Changing or removing the current API endpoints before an approved compatibility plan.
 - Multi-learner support on a shared deployment.
 
 ## Unresolved technical questions
 
-1. Is a fixed 15-second checkpoint cadence acceptable, and what maximum progress-loss window should the product promise when the browser or network is interrupted?
-2. What is the rollout policy for the existing `POST /api/sessions` once the React frontend uses individual-session endpoints, so old clients and new records cannot double-count?
+1. What checkpoint cadence and maximum progress-loss window should the frontend promise when the browser or network is interrupted? The current 15-second interval remains a design recommendation; automatic scheduling is not implemented.
+2. What is the rollout policy for the existing `POST /api/sessions` when the React frontend adopts individual-session endpoints, so old clients and new records cannot double-count?

@@ -39,7 +39,7 @@ The architecture should follow these principles:
 
 ### 3.1 Current architecture style
 
-The current application is a small React/Vite frontend and a Node.js/Express backend. In production, Express serves Vite's static build and exposes the existing JSON API from the same server. During development, Vite serves the frontend and proxies `/api` requests to Express.
+The current application is a React/Vite frontend and a modular Node.js/Express backend. In production, Express serves Vite's static build and both the legacy aggregate API and the individual study-session API from the same server. During development, Vite serves the frontend and proxies `/api` requests to Express. Individual session lifecycle records use PostgreSQL through Prisma 7; the older aggregate statistics API continues to use its JSON file.
 
 ```text
 Learner's browser
@@ -54,16 +54,18 @@ Node.js process
        |  /api/health                |
        |  /api/stats                 |
        |  /api/sessions              |
+       |  /api/study-sessions/*      |
        |                             |
        |  Static frontend delivery   |
        +-----------------------------+
           |                     |
           | API responses       | Static files
           v                     v
-   Session statistics      React / CSS / JS
-          |
-          v
- backend/data/sessions.json
+   Legacy aggregates        Individual sessions
+          |                         |
+          v                         v
+ backend/data/              PostgreSQL via
+ sessions.json               Prisma 7
 
 Browser Local Storage
   - Timer duration settings
@@ -91,39 +93,73 @@ The diagram represents the implementation described by the current source files.
 | Timer scheduling | Browser `setInterval` and timestamp-based countdown |
 | Browser preferences | `localStorage` |
 | Notification sound | Web Audio API |
-| Session statistics storage | JSON file using Node.js `fs` |
+| Legacy aggregate totals | JSON file using Node.js `fs` |
+| Individual study sessions | PostgreSQL through Prisma 7 and `@prisma/adapter-pg` |
+| Session mutations | Prisma transactions, optimistic versions, checkpoint operation receipts |
 | File path handling | Node.js `path` |
 
 The frontend uses a system font stack with Inter first in the CSS font-family list. The current styles define a responsive layout, focus-visible states, and reduced-motion handling.
 
 ### 3.3 Current project structure
 
-The known project structure is:
+The key project structure is:
 
 ```text
 Grow-Kind/
-├── backend/
-│   ├── data/
-│   │   └── .gitkeep
-│   └── server.js
-├── frontend/
-│   ├── src/
-│   │   ├── components/
-│   │   ├── App.jsx
-│   │   └── main.jsx
-│   ├── test/
-│   ├── index.html
-│   ├── session-api.js
-│   ├── styles.css
-│   └── timer-core.js
-├── vite.config.js
-├── .gitignore
-├── package.json
-├── package-lock.json
-└── README.md
+|-- backend/
+|   |-- data/                         # Runtime JSON aggregate data (ignored)
+|   |-- db/
+|   |   `-- prisma-client.js
+|   |-- integration/
+|   |   `-- study-sessions-postgres.js
+|   |-- study-sessions/
+|   |   |-- routes.js
+|   |   `-- service.js
+|   |-- test/
+|   |   |-- postgres-test-database.test.js
+|   |   |-- server.test.js
+|   |   `-- study-sessions.test.js
+|   |-- test-support/
+|   |   |-- memory-prisma.js
+|   |   `-- postgres-test-database.js
+|   `-- server.js
+|-- frontend/
+|   |-- src/
+|   |   |-- components/
+|   |   |   |-- SettingsCard.jsx
+|   |   |   |-- StatsCard.jsx
+|   |   |   `-- TimerCard.jsx
+|   |   |-- App.jsx
+|   |   `-- main.jsx
+|   |-- test/
+|   |   |-- react-app.test.jsx
+|   |   |-- session-api.test.js
+|   |   `-- timer-core.test.js
+|   |-- index.html
+|   |-- session-api.js
+|   |-- styles.css
+|   `-- timer-core.js
+|-- prisma/
+|   |-- migrations/
+|   |   |-- 20261217161142_init_study_sessions/
+|   |   |   `-- migration.sql
+|   |   `-- migration_lock.toml
+|   `-- schema.prisma
+|-- prisma7.config.ts
+|-- package.json
+|-- .gitignore
+|-- package-lock.json
+|-- API.md
+|-- ARCHITECTURE.md
+|-- CHANGELOG.md
+|-- vite.config.js
+`-- README.md
 ```
 
-The `backend/data/sessions.json` file is created by the backend when it is first needed. It is generated runtime data and is ignored by Git.
+
+The `backend/data/sessions.json` file is created by the backend when it is first needed. It is generated runtime data and is ignored by Git. The generated Prisma client is also ignored and is created from the checked-in Prisma schema.
+
+`npm run build` generates the Prisma client from `prisma/schema.prisma` before building the Vite frontend. Generated client files are not committed.
 
 ## 4. Current frontend architecture
 
@@ -191,11 +227,13 @@ The current CSS includes:
 
 - JSON request parsing with a 10 KB request-body limit.
 - Health-check requests.
-- Reading session statistics.
-- Recording completed study sessions.
-- Creating and reading the JSON statistics file.
+- Mounting the legacy aggregate API and the individual study-session lifecycle routes.
+- Creating and reading the legacy JSON statistics file.
+- Lazily creating the shared Prisma client and disconnecting it during graceful shutdown.
 - Serving the production frontend files generated in `frontend/dist` by Vite.
-- Returning API-specific and page-level not-found responses.
+- Returning API-specific and page-level not-found responses and consistent validation errors.
+
+The lifecycle routes and business logic are separated into `backend/study-sessions/routes.js` and `backend/study-sessions/service.js`. `backend/db/prisma-client.js` creates the Prisma 7 client with `@prisma/adapter-pg` and `DATABASE_URL`. The client is created only when a lifecycle request first needs it.
 
 The server uses the `PORT` environment variable when provided and otherwise listens on port `3000`. It binds to `0.0.0.0`.
 
@@ -208,14 +246,21 @@ The Express `x-powered-by` header is disabled.
 | `GET` | `/api/health` | Returns `{ "status": "ok" }` when the server responds. |
 | `GET` | `/api/stats?date=YYYY-MM-DD` | Returns the all-time count and count for the requested date. |
 | `POST` | `/api/sessions` | Increments the all-time and date-specific session counts. |
+| `POST` | `/api/study-sessions` | Starts an individual session, idempotent by client-generated UUID. |
+| `GET` | `/api/study-sessions/current` | Retrieves the deployment's one unfinished session, if present. |
+| `POST` | `/api/study-sessions/{id}/pause` | Persists active duration and pauses a session. |
+| `POST` | `/api/study-sessions/{id}/resume` | Resumes the same session or performs explicit interruption recovery. |
+| `POST` | `/api/study-sessions/{id}/checkpoints` | Persists an idempotent active-time checkpoint. |
+| `POST` | `/api/study-sessions/{id}/complete` | Completes only when server-calculated active duration meets the plan. |
+| `POST` | `/api/study-sessions/{id}/abandon` | Marks an unfinished session abandoned. |
 
 The date value is validated against the `YYYY-MM-DD` format and checked as a real calendar date. Invalid dates receive an HTTP `400` response.
 
-The session endpoint responds with HTTP `201` when a session is recorded. Read or write failures return an HTTP `500` response with a user-facing error message.
+The legacy session endpoint responds with HTTP `201` when an aggregate is recorded. Lifecycle mutations use optimistic `version` checks and transactions. Validation errors return `400`, missing sessions `404`, lifecycle or concurrency conflicts `409`, and database failures `503`. See `API.md` for request and response formats.
 
 ### 5.3 Current data storage
 
-The backend stores statistics in:
+The legacy aggregate API stores its statistics in:
 
 ```text
 backend/data/sessions.json
@@ -235,7 +280,9 @@ The current data shape is:
 
 The backend creates the data directory and initial file if they do not exist.
 
-**Current limitation:** this is file-based storage for a small local application. It is not a relational database and is not yet suitable as the long-term persistence layer for a multi-user platform. Concurrent writes, backups, data migrations, multi-instance deployment, and user-level data separation need a more robust design before the system grows.
+Individual lifecycle records and checkpoint receipts are stored in PostgreSQL. Prisma migrations define lifecycle checks, checkpoint uniqueness, and a partial unique index allowing at most one `IN_PROGRESS` session per deployment. The stores remain separate: the JSON counts have not been imported, and `/api/stats` does not count individual PostgreSQL rows. No production data migration or statistics cutover is included.
+
+**Current limitation:** legacy JSON storage remains a single-file mechanism and is not suitable for concurrent multi-instance writes. PostgreSQL session records are deployment-wide because user accounts and per-user isolation are not implemented.
 
 ### 5.4 Frontend-to-backend data flow
 
@@ -243,7 +290,7 @@ The backend creates the data directory and initial file if they do not exist.
 
 1. The frontend determines the current local calendar date.
 2. It sends `GET /api/stats?date=YYYY-MM-DD`.
-3. Express validates the date and reads the JSON file.
+3. Express validates the date and reads the legacy JSON file.
 4. The backend returns the all-time and requested-day counts.
 5. The frontend updates the progress display.
 
@@ -256,7 +303,7 @@ The backend creates the data directory and initial file if they do not exist.
 5. The backend returns the updated counts.
 6. The frontend refreshes the displayed totals.
 
-The current frontend displays a message if the save fails. The timer phase can finish even if the request to save the session does not succeed.
+The current frontend still uses the legacy aggregate endpoint and displays a message if the save fails. It has not yet been integrated with the individual lifecycle API; that remains a later phase. The lifecycle API reports success only after the corresponding database transaction commits.
 
 ## 6. Confirmed technology decisions
 
@@ -266,10 +313,10 @@ The following choices have been selected. Some apply to the current implementati
 |---|---|---|
 | Frontend | React and Vite | Implemented in JavaScript; TypeScript is not in use. |
 | Backend runtime | Node.js | Node.js will remain the backend runtime as the platform expands. |
-| Relational database | PostgreSQL | Approved for future relational storage; not yet integrated. |
-| Database access and management | Prisma ORM | Prisma will be used to define and manage application data access, models, and migrations. |
+| Relational database | PostgreSQL | Integrated for individual study-session lifecycle records. |
+| Database access and management | Prisma 7 ORM | Integrated with the `pg` adapter for lifecycle models, queries, and migrations. |
 
-PostgreSQL and Prisma are approved future technologies, not part of the current runtime. The backend continues to use JSON-file storage for aggregate session totals.
+The existing aggregate statistics endpoints continue to use JSON-file storage. PostgreSQL session records are not combined with the old aggregate counts until a separately reviewed import and cutover plan is implemented.
 
 The existing Express backend can remain in place while the application is small. A framework change is not required merely because the platform is growing.
 
@@ -343,7 +390,7 @@ The current Express application can evolve into a modular monolith. Possible mod
 
 **ORM: Prisma — confirmed.**
 
-**Database engine: PostgreSQL approved for future relational storage, not implemented.** Prisma is the intended ORM for that future work. The current backend continues to store aggregate session totals in a JSON file.
+**Database engine: PostgreSQL — implemented for individual study-session lifecycle records in Phase 3.2/3.3.** Prisma 7 is used with the `pg` adapter. Legacy aggregate session totals continue to use the JSON file until a separately approved migration and statistics cutover.
 
 The future data model should consider:
 
@@ -371,6 +418,8 @@ The platform should build a layered testing approach:
 - **Accessibility checks:** keyboard use, semantics, contrast, and assistive-technology support.
 
 Node's built-in test runner covers timer-core and Express API behavior. Vitest with jsdom and React Testing Library covers React component behavior. Browser end-to-end testing remains a possible later addition.
+
+PostgreSQL study-session integration tests use the real Prisma client and are run separately with `npm run test:integration`. The command generates Prisma Client first, then requires an explicit process-level `DATABASE_URL` for the `grow_kind_test` database on a loopback host (`localhost`, `127.0.0.1`, or `::1`). It does not fall back to `.env`, run migrations, or reset the database. Apply the existing migration beforehand, run the tests sequentially, and ensure the test database has no existing `IN_PROGRESS` session. Each test deletes only records created under its own generated session IDs. Ordinary `npm test` does not connect to PostgreSQL.
 
 ### 7.7 Delivery and infrastructure direction
 
@@ -423,7 +472,7 @@ Grow Kind should scale through measured improvements:
 
 1. Keep the early application simple and understandable.
 2. Separate backend modules as product responsibilities expand.
-3. Replace JSON-file persistence with a database before introducing multi-user persistent data.
+3. Move the remaining legacy aggregate totals from JSON-file persistence to the database before introducing multi-user persistent data.
 4. Add indexes and optimise queries based on observed usage.
 5. Introduce caching or background processing only when a measurable need appears.
 6. Use horizontal scaling only after application state and persistence are designed to support it.
@@ -437,9 +486,9 @@ The architecture is expected to evolve in stages.
 
 | Stage | Architectural focus |
 |---|---|
-| Current foundation | React/Vite frontend, Node.js/Express application, JSON session statistics. |
+| Current foundation | React/Vite frontend, Node.js/Express application, legacy JSON aggregates, and Prisma-backed PostgreSQL session lifecycle API. |
 | Engineering foundation | Clear module boundaries, documented API contracts, automated tests, environment configuration, and reliable error handling. |
-| Structured persistence | Select a relational database, introduce Prisma, design migrations, and move session data safely. |
+| Structured persistence | Prisma 7 and PostgreSQL are integrated for individual sessions; legacy aggregate import and statistics cutover remain future work. |
 | Multi-user foundation | Authentication, authorisation, user-owned data, privacy controls, and account lifecycle. |
 | Personal Study OS | Add tasks, subjects, goals, study history, analytics, and notifications as separate application modules. |
 | Expanded platform | Evaluate PWA/offline support, collaboration, real-time features, integrations, and AI-assisted capabilities. |
@@ -463,8 +512,8 @@ Each decision should capture:
 Initial decisions to record include:
 
 1. Node.js as the backend runtime — confirmed.
-2. Prisma as the ORM — confirmed for future database-backed development.
-3. PostgreSQL and Prisma — approved future direction; not integrated.
+2. Prisma 7 with the `pg` adapter — integrated for individual study-session data.
+3. PostgreSQL — integrated for the Phase 3 study-session lifecycle; legacy aggregate data remains in JSON pending a separately reviewed cutover.
 4. React and Vite — implemented frontend; TypeScript is not in use.
 5. Express continuation versus a future framework change — to be evaluated.
 6. Modular monolith as the preferred initial growth architecture.
@@ -483,4 +532,4 @@ Keep the current implementation, accepted decisions, and future proposals clearl
 
 ---
 
-**Architecture summary:** Grow Kind currently has a React/Vite study timer served in production by Node.js/Express. The Express API and JSON-file session storage remain in place. The architecture will evolve incrementally toward a modular Personal Study OS. PostgreSQL and Prisma remain future technologies and are not integrated.
+**Architecture summary:** Grow Kind has a React/Vite study timer served in production by Node.js/Express. Express exposes the existing JSON aggregate API and a separate Prisma-backed PostgreSQL API for individual study-session lifecycles. The frontend still uses the legacy aggregate API; PostgreSQL records are not included in those totals. Legacy data migration and frontend lifecycle integration remain later work.

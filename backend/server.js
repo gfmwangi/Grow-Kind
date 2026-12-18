@@ -3,6 +3,9 @@
 const express = require("express");
 const fs = require("node:fs");
 const path = require("node:path");
+const { disconnectPrismaClient, getPrismaClient } = require("./db/prisma-client");
+const { createStudySessionService } = require("./study-sessions/service");
+const { createStudySessionRouter } = require("./study-sessions/routes");
 
 const port = Number(process.env.PORT) || 3000;
 const frontendDirectory = path.join(__dirname, "..", "frontend", "dist");
@@ -11,9 +14,26 @@ const defaultDataFile = path.join(__dirname, "data", "sessions.json");
 function createApp(options = {}) {
   const app = express();
   const dataFile = options.dataFile || process.env.GROW_KIND_DATA_FILE || defaultDataFile;
+  let studySessionService = options.studySessions || null;
 
   app.disable("x-powered-by");
   app.use(express.json({ limit: "10kb" }));
+  app.use((error, request, response, next) => {
+    if (error?.type === "entity.parse.failed") {
+      return response.status(400).json({ error: "Request body must contain valid JSON.", code: "VALIDATION_ERROR" });
+    }
+    if (error?.type === "entity.too.large") {
+      return response.status(413).json({ error: "Request body is too large.", code: "VALIDATION_ERROR" });
+    }
+    return next(error);
+  });
+
+  app.use("/api/study-sessions", createStudySessionRouter(() => {
+    if (!studySessionService) {
+      studySessionService = createStudySessionService(options.prisma || getPrismaClient());
+    }
+    return studySessionService;
+  }));
 
   function prepareDataFile() {
     fs.mkdirSync(path.dirname(dataFile), { recursive: true });
@@ -124,9 +144,17 @@ function createApp(options = {}) {
 
 if (require.main === module) {
   const app = createApp();
-  app.listen(port, "0.0.0.0", () => {
+  const server = app.listen(port, "0.0.0.0", () => {
     console.log(`Study Timer is running at http://localhost:${port}`);
   });
+  for (const signal of ["SIGINT", "SIGTERM"]) {
+    process.once(signal, () => {
+      server.close(async () => {
+        await disconnectPrismaClient().catch(() => {});
+        process.exit(0);
+      });
+    });
+  }
 }
 
 module.exports = { createApp };
