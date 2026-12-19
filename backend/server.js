@@ -7,6 +7,10 @@ const { disconnectPrismaClient, getPrismaClient } = require("./db/prisma-client"
 const { createStudySessionService } = require("./study-sessions/service");
 const { createStudySessionRouter } = require("./study-sessions/routes");
 const { createStatisticsService } = require("./statistics/service");
+const { createSubjectService } = require("./subjects/service");
+const { createSubjectRouter } = require("./subjects/routes");
+const { createTaskService } = require("./tasks/service");
+const { createTaskRouter } = require("./tasks/routes");
 
 const port = Number(process.env.PORT) || 3000;
 const frontendDirectory = path.join(__dirname, "..", "frontend", "dist");
@@ -17,6 +21,8 @@ function createApp(options = {}) {
   const dataFile = options.dataFile || process.env.GROW_KIND_DATA_FILE || defaultDataFile;
   let studySessionService = options.studySessions || null;
   let statisticsService = options.statistics || null;
+  let subjectService = options.subjects || null;
+  let taskService = options.tasks || null;
   const statisticsSource = options.statisticsSource || process.env.GROW_KIND_STATISTICS_SOURCE || "legacy";
   if (!new Set(["legacy", "postgres"]).has(statisticsSource)) {
     throw new Error("GROW_KIND_STATISTICS_SOURCE must be either legacy or postgres.");
@@ -25,6 +31,16 @@ function createApp(options = {}) {
   function getStatisticsService() {
     if (!statisticsService) statisticsService = createStatisticsService(options.prisma || getPrismaClient());
     return statisticsService;
+  }
+
+  function getSubjectService() {
+    if (!subjectService) subjectService = createSubjectService(options.prisma || getPrismaClient());
+    return subjectService;
+  }
+
+  function getTaskService() {
+    if (!taskService) taskService = createTaskService(options.prisma || getPrismaClient());
+    return taskService;
   }
 
   app.disable("x-powered-by");
@@ -45,6 +61,9 @@ function createApp(options = {}) {
     }
     return studySessionService;
   }, getStatisticsService));
+
+  app.use("/api/subjects", createSubjectRouter(getSubjectService, getTaskService));
+  app.use("/api/tasks", createTaskRouter(getTaskService));
 
   function prepareDataFile() {
     fs.mkdirSync(path.dirname(dataFile), { recursive: true });

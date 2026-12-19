@@ -2,7 +2,7 @@ import React from "react";
 
 const RING_CIRCUMFERENCE = 2 * Math.PI * 88;
 
-export default function TimerCard({ timer, timerNote, sessionFeedback, completionPending, completionFailed, completionConfirmed, controlsDisabled, recoverySession, allowStudyTransition, onToggle, onReset, onContinue, onRetryComplete, onRecover, onAbandon }) {
+export default function TimerCard({ timer, timerNote, sessionFeedback, completionPending, completionFailed, completionConfirmed, controlsDisabled, recoverySession, recoveryTask, allowStudyTransition, subjects = [], selectedSubjectId = "", tasks = [], selectedTaskId = "", tasksLoading = false, hasMoreTasks = false, associationMessage = "", associationsDisabled = false, onSubjectChange, onTaskChange, onLoadMoreTasks, onToggle, onReset, onContinue, onRetryComplete, onRecover, onAbandon }) {
   const phaseName = timer.phase === "study" ? "Study session" : "Break time";
   const phaseComplete = Boolean(timer.completion) && (timer.completion.phase === "break" || completionConfirmed);
   const progress = timer.phaseLengthSeconds > 0
@@ -19,6 +19,26 @@ export default function TimerCard({ timer, timerNote, sessionFeedback, completio
           <h2 id="timer-heading">One thing at a time.</h2>
         </div>
         <span className="phase-badge">{phaseComplete ? `${phaseName} complete` : phaseName}</span>
+      </div>
+
+      <div className="session-associations">
+        <label>
+          Subject
+          <select value={selectedSubjectId} onChange={event => onSubjectChange?.(event.target.value)} disabled={associationsDisabled}>
+            <option value="">No subject</option>
+            {subjects.map(subject => <option key={subject.id} value={subject.id}>{subject.name}</option>)}
+          </select>
+        </label>
+        <label>
+          Task (optional)
+          <select value={selectedTaskId} onChange={event => onTaskChange?.(event.target.value)} disabled={associationsDisabled || !selectedSubjectId || tasksLoading}>
+            <option value="">No task</option>
+            {recoveryTask && <option value={recoveryTask.id}>{recoveryTask.title}</option>}
+            {tasks.map(task => <option key={task.id} value={task.id}>{task.title}</option>)}
+          </select>
+        </label>
+        {hasMoreTasks && <button className="button button-secondary" type="button" onClick={onLoadMoreTasks} disabled={tasksLoading || associationsDisabled}>{tasksLoading ? "Loading tasks..." : "Load more tasks"}</button>}
+        {associationMessage && <p className="association-message" role="status">{associationMessage}</p>}
       </div>
 
       <div

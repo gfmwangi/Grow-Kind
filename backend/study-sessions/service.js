@@ -33,7 +33,12 @@ function toSessionDto(session) {
     endedAt: session.endedAt?.toISOString() || null,
     completedOn: session.completedOn ? session.completedOn.toISOString().slice(0, 10) : null,
     version: session.version,
-    checkpointSequence: session.checkpointSequence
+    checkpointSequence: session.checkpointSequence,
+    subjectId: session.subjectId ?? null,
+    taskId: session.taskId ?? null,
+    taskSubjectId: session.taskSubjectId ?? null,
+    subjectNameAtStart: session.subjectNameAtStart ?? null,
+    taskTitleAtStart: session.taskTitleAtStart ?? null
   };
 }
 
@@ -117,19 +122,40 @@ function createStudySessionService(prisma) {
     return tx.studySession.findUnique({ where: { id: session.id } });
   }
 
-  async function start({ id, plannedDurationSeconds }) {
+  async function start({ id, plannedDurationSeconds, subjectId = null, taskId = null }) {
     if (!Number.isInteger(plannedDurationSeconds) || plannedDurationSeconds < 60 || plannedDurationSeconds > 10800) {
       fail(400, "VALIDATION_ERROR", "plannedDurationSeconds must be an integer from 60 to 10800.");
     }
+    if ((subjectId !== null && !isUuid(subjectId)) || (taskId !== null && !isUuid(taskId))) {
+      fail(400, "VALIDATION_ERROR", "subjectId and taskId must be UUIDs when supplied.");
+    }
+    if (taskId && !subjectId) fail(400, "VALIDATION_ERROR", "subjectId is required when taskId is supplied.");
+    subjectId = subjectId?.toLowerCase() || null;
+    taskId = taskId?.toLowerCase() || null;
 
     try {
       return await transaction(async (tx) => {
         const existing = await tx.studySession.findUnique({ where: { id } });
         if (existing) {
-          if (existing.plannedDurationSeconds !== plannedDurationSeconds) {
+          if (existing.plannedDurationSeconds !== plannedDurationSeconds
+            || (existing.subjectId ?? null) !== subjectId || (existing.taskId ?? null) !== taskId) {
             fail(409, "IDEMPOTENCY_CONFLICT", "This session ID was already used with different session details.");
           }
           return { session: toSessionDto(existing), replayed: true };
+        }
+
+        let subject = null;
+        let task = null;
+        if (subjectId) {
+          subject = await tx.subject.findUnique({ where: { id: subjectId } });
+          if (!subject) fail(404, "SUBJECT_NOT_FOUND", "Subject was not found.");
+        }
+        if (taskId) {
+          task = await tx.task.findUnique({ where: { id: taskId } });
+          if (!task) fail(404, "TASK_NOT_FOUND", "Task was not found.");
+          if (task.subjectId !== subjectId) {
+            fail(400, "VALIDATION_ERROR", "taskId must belong to the supplied subjectId.");
+          }
         }
 
         const now = await databaseNow(tx);
@@ -138,7 +164,12 @@ function createStudySessionService(prisma) {
             id,
             startedAt: now,
             activeSegmentStartedAt: now,
-            plannedDurationSeconds
+            plannedDurationSeconds,
+            subjectId,
+            taskId,
+            taskSubjectId: taskId ? subjectId : null,
+            subjectNameAtStart: subject?.name ?? null,
+            taskTitleAtStart: task?.title ?? null
           }
         });
         return { session: toSessionDto(session), replayed: false };
@@ -147,11 +178,16 @@ function createStudySessionService(prisma) {
       if (error instanceof StudySessionError && error.code !== "CONCURRENT_UPDATE") throw error;
       if (isPrismaCode(error, "P2002") || (error instanceof StudySessionError && error.code === "CONCURRENT_UPDATE")) {
         const existing = await prisma.studySession.findUnique({ where: { id } }).catch(() => null);
-        if (existing && existing.plannedDurationSeconds === plannedDurationSeconds) {
+        if (existing && existing.plannedDurationSeconds === plannedDurationSeconds
+          && (existing.subjectId ?? null) === subjectId && (existing.taskId ?? null) === taskId) {
           return { session: toSessionDto(existing), replayed: true };
         }
+        if (existing) fail(409, "IDEMPOTENCY_CONFLICT", "This session ID was already used with different session details.");
         if (error instanceof StudySessionError) throw error;
         fail(409, "ACTIVE_SESSION_EXISTS", "An unfinished study session already exists. Recover or abandon it before starting another.");
+      }
+      if (isPrismaCode(error, "P2003")) {
+        fail(404, "ASSOCIATION_NOT_FOUND", "The selected subject or task no longer exists.");
       }
       throw error;
     }

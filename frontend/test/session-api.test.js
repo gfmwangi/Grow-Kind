@@ -3,7 +3,7 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const sessionApi = require("../session-api");
-const { postCompletedSession, getCurrentStudySession, getStudyStatistics, getStudySessionHistory, startStudySession, pauseStudySession, resumeStudySession, checkpointStudySession, completeStudySession, abandonStudySession, SessionApiError } = sessionApi;
+const { postCompletedSession, getCurrentStudySession, getSubjects, getSubjectTasks, getStudyStatistics, getStudySessionHistory, startStudySession, pauseStudySession, resumeStudySession, checkpointStudySession, completeStudySession, abandonStudySession, SessionApiError } = sessionApi;
 
 test("completed session request preserves the existing API contract", async () => {
   let request;
@@ -43,7 +43,9 @@ test("study-session helpers preserve the documented lifecycle paths and JSON bod
   };
 
   await getCurrentStudySession(fetchImpl);
-  await startStudySession("session-id", 1500, fetchImpl);
+  await getSubjects(fetchImpl);
+  await getSubjectTasks("subject-id", { limit: 50, cursor: "task-cursor" }, fetchImpl);
+  await startStudySession("session-id", 1500, { subjectId: "subject-id", taskId: "task-id" }, fetchImpl);
   await pauseStudySession("session-id", 2, fetchImpl);
   await resumeStudySession("session-id", 3, true, fetchImpl);
   await checkpointStudySession("session-id", "operation-id", 4, 4, fetchImpl);
@@ -52,6 +54,8 @@ test("study-session helpers preserve the documented lifecycle paths and JSON bod
 
   assert.deepEqual(requests.map(({ url, options }) => [url, options.method]), [
     ["/api/study-sessions/current", "GET"],
+    ["/api/subjects", "GET"],
+    ["/api/subjects/subject-id/tasks?limit=50&cursor=task-cursor", "GET"],
     ["/api/study-sessions", "POST"],
     ["/api/study-sessions/session-id/pause", "POST"],
     ["/api/study-sessions/session-id/resume", "POST"],
@@ -59,8 +63,8 @@ test("study-session helpers preserve the documented lifecycle paths and JSON bod
     ["/api/study-sessions/session-id/complete", "POST"],
     ["/api/study-sessions/session-id/abandon", "POST"]
   ]);
-  assert.deepEqual(requests.slice(1).map(({ options }) => JSON.parse(options.body)), [
-    { id: "session-id", plannedDurationSeconds: 1500 },
+  assert.deepEqual(requests.filter(({ options }) => options.method === "POST").map(({ options }) => JSON.parse(options.body)), [
+    { id: "session-id", plannedDurationSeconds: 1500, subjectId: "subject-id", taskId: "task-id" },
     { expectedVersion: 2 },
     { expectedVersion: 3, recover: true },
     { operationId: "operation-id", expectedSequence: 4, expectedVersion: 4 },

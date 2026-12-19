@@ -20,7 +20,7 @@ function changeCursorPayload(cursor, update) {
 }
 
 const rows = [
-  { id: "00000000-0000-4000-8000-00000000000b", status: "COMPLETED", completedOn: new Date("2026-12-18T00:00:00Z"), endedAt: new Date("2026-12-18T11:00:00Z"), plannedDurationSeconds: 1500, actualDurationSeconds: 1500, activeDurationRemainderMilliseconds: 725 },
+  { id: "00000000-0000-4000-8000-00000000000b", status: "COMPLETED", completedOn: new Date("2026-12-18T00:00:00Z"), endedAt: new Date("2026-12-18T11:00:00Z"), plannedDurationSeconds: 1500, actualDurationSeconds: 1500, activeDurationRemainderMilliseconds: 725, subjectId: "11111111-1111-4111-8111-111111111111", taskId: "22222222-2222-4222-8222-222222222222", taskSubjectId: "11111111-1111-4111-8111-111111111111", subjectNameAtStart: "Biology", taskTitleAtStart: "Read chapter" },
   { id: "00000000-0000-4000-8000-00000000000a", status: "COMPLETED", completedOn: new Date("2026-12-18T00:00:00Z"), endedAt: new Date("2026-12-18T10:00:00Z"), plannedDurationSeconds: 1500, actualDurationSeconds: 1499, activeDurationRemainderMilliseconds: 999 },
   { id: "00000000-0000-4000-8000-00000000000c", status: "ABANDONED", completedOn: new Date("2026-12-18T00:00:00Z"), endedAt: null, plannedDurationSeconds: 1500, actualDurationSeconds: 500, activeDurationRemainderMilliseconds: 0 }
 ];
@@ -93,6 +93,9 @@ test("history includes only completed PostgreSQL sessions in deterministic newes
   assert.equal(page.items.length, 1);
   assert.ok(page.items[0].id.endsWith("b"));
   assert.equal(page.items[0].actualDurationMilliseconds, 1500725);
+  assert.equal(page.items[0].subjectNameAtStart, "Biology");
+  assert.equal(page.items[0].taskTitleAtStart, "Read chapter");
+  assert.equal(page.items[0].taskId, "22222222-2222-4222-8222-222222222222");
   assert.ok(page.nextCursor);
   const secondPage = await service.getHistory({ ...filters, limit: 1, cursor: page.nextCursor });
   assert.ok(secondPage.items[0].id.endsWith("a"));

@@ -1,5 +1,7 @@
 "use strict";
 
+const { randomUUID } = require("node:crypto");
+
 function prismaError(code, message) {
   const error = new Error(message);
   error.code = code;
@@ -21,9 +23,45 @@ function applyData(record, data) {
   return record;
 }
 
+function matchesValue(actual, expected) {
+  if (expected === null) return actual === null || actual === undefined;
+  if (expected instanceof Date) return actual instanceof Date && actual.getTime() === expected.getTime();
+  if (expected && typeof expected === "object" && !(expected instanceof Date)) {
+    if (Object.hasOwn(expected, "not") && actual === expected.not) return false;
+    if (Object.hasOwn(expected, "gte") && !(actual instanceof Date && actual >= expected.gte)) return false;
+    if (Object.hasOwn(expected, "lte") && !(actual instanceof Date && actual <= expected.lte)) return false;
+    if (Object.hasOwn(expected, "gt") && !(actual instanceof Date ? actual > expected.gt : actual > expected.gt)) return false;
+    if (Object.hasOwn(expected, "lt") && !(actual instanceof Date && actual < expected.lt)) return false;
+    return true;
+  }
+  return actual === expected;
+}
+
+function matchesWhere(record, where = {}) {
+  for (const [key, expected] of Object.entries(where)) {
+    if (key === "AND") {
+      if (!expected.every(condition => matchesWhere(record, condition))) return false;
+    } else if (key === "OR") {
+      if (!expected.some(condition => matchesWhere(record, condition))) return false;
+    } else if (!matchesValue(record[key], expected)) return false;
+  }
+  return true;
+}
+
+function withSubject(task, subjects, include) {
+  const result = copy(task);
+  if (include?.subject) {
+    const subject = subjects.get(task.subjectId);
+    result.subject = subject ? copy(subject) : null;
+  }
+  return result;
+}
+
 function createMemoryPrisma({ now = new Date("2026-12-17T10:00:00.000Z") } = {}) {
   const sessions = new Map();
   const checkpoints = new Map();
+  const subjects = new Map();
+  const tasks = new Map();
   let currentTime = new Date(now);
   let transactionTail = Promise.resolve();
   let failCheckpointCreate = false;
@@ -31,6 +69,96 @@ function createMemoryPrisma({ now = new Date("2026-12-17T10:00:00.000Z") } = {})
   const client = {};
   const tx = {
     $queryRaw: async () => [{ now: new Date(currentTime) }],
+    subject: {
+      findUnique: async ({ where }) => copy(subjects.get(where.id) || null),
+      findMany: async ({ orderBy = [] } = {}) => {
+        const rows = [...subjects.values()].map(copy);
+        if (orderBy.length) rows.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+        return rows;
+      },
+      count: async ({ where = {} } = {}) => [...subjects.values()].filter(row => matchesWhere(row, where)).length,
+      create: async ({ data }) => {
+        const subject = {
+          id: data.id || randomUUID(), name: data.name,
+          createdAt: new Date(currentTime), updatedAt: new Date(currentTime)
+        };
+        subjects.set(subject.id, subject);
+        return copy(subject);
+      },
+      update: async ({ where, data }) => {
+        const subject = subjects.get(where.id);
+        if (!subject) throw prismaError("P2025", "Subject not found.");
+        applyData(subject, data);
+        subject.updatedAt = new Date(currentTime);
+        return copy(subject);
+      },
+      delete: async ({ where }) => {
+        const subject = subjects.get(where.id);
+        if (!subject) throw prismaError("P2025", "Subject not found.");
+        if ([...tasks.values()].some(task => task.subjectId === where.id)) {
+          throw prismaError("P2003", "Subject is referenced by tasks.");
+        }
+        subjects.delete(where.id);
+        for (const session of sessions.values()) {
+          if (session.subjectId === where.id) session.subjectId = null;
+        }
+        return copy(subject);
+      }
+    },
+    task: {
+      findUnique: async ({ where, include }) => {
+        const task = tasks.get(where.id);
+        return task ? withSubject(task, subjects, include) : null;
+      },
+      findMany: async ({ where = {}, orderBy = [], take = Infinity, include } = {}) => {
+        const rows = [...tasks.values()].filter(task => matchesWhere(task, where));
+        rows.sort((a, b) => {
+          const aDue = a.dueDate;
+          const bDue = b.dueDate;
+          if (aDue === null && bDue !== null) return 1;
+          if (aDue !== null && bDue === null) return -1;
+          if (aDue && bDue && aDue.getTime() !== bDue.getTime()) return aDue - bDue;
+          return a.id.localeCompare(b.id);
+        });
+        return rows.slice(0, take).map(row => withSubject(row, subjects, include));
+      },
+      count: async ({ where = {} } = {}) => [...tasks.values()].filter(row => matchesWhere(row, where)).length,
+      create: async ({ data, include }) => {
+        if (!subjects.has(data.subjectId)) throw prismaError("P2003", "Subject does not exist.");
+        const task = {
+          id: data.id || randomUUID(), subjectId: data.subjectId, title: data.title,
+          description: data.description ?? null, priority: data.priority || "MEDIUM",
+          status: data.status || "TODO", dueDate: copy(data.dueDate ?? null),
+          completedAt: copy(data.completedAt ?? null), createdAt: new Date(currentTime), updatedAt: new Date(currentTime)
+        };
+        tasks.set(task.id, task);
+        return withSubject(task, subjects, include);
+      },
+      update: async ({ where, data, include }) => {
+        const task = tasks.get(where.id);
+        if (!task) throw prismaError("P2025", "Task not found.");
+        const nextSubjectId = data.subjectId || task.subjectId;
+        if (!subjects.has(nextSubjectId)) throw prismaError("P2003", "Subject does not exist.");
+        if (nextSubjectId !== task.subjectId && [...sessions.values()].some(session => session.taskId === task.id)) {
+          throw prismaError("P2003", "Task is referenced by sessions.");
+        }
+        applyData(task, data);
+        task.updatedAt = new Date(currentTime);
+        return withSubject(task, subjects, include);
+      },
+      delete: async ({ where }) => {
+        const task = tasks.get(where.id);
+        if (!task) throw prismaError("P2025", "Task not found.");
+        tasks.delete(where.id);
+        for (const session of sessions.values()) {
+          if (session.taskId === where.id) {
+            session.taskId = null;
+            session.taskSubjectId = null;
+          }
+        }
+        return copy(task);
+      }
+    },
     studySession: {
       findUnique: async ({ where }) => copy(sessions.get(where.id) || null),
       findFirst: async ({ where }) => copy([...sessions.values()].find(session => session.status === where.status) || null),
@@ -40,6 +168,13 @@ function createMemoryPrisma({ now = new Date("2026-12-17T10:00:00.000Z") } = {})
           throw prismaError("P2002", "Unique active session index violation.");
         }
         if (sessions.has(data.id)) throw prismaError("P2002", "Session ID already exists.");
+        if (data.subjectId && !subjects.has(data.subjectId)) throw prismaError("P2003", "Subject does not exist.");
+        if (data.taskId) {
+          const task = tasks.get(data.taskId);
+          if (!task || task.subjectId !== data.taskSubjectId || data.taskSubjectId !== data.subjectId) {
+            throw prismaError("P2003", "Task and subject association is inconsistent.");
+          }
+        }
         const session = {
           id: data.id,
           startedAt: copy(data.startedAt || currentTime),
@@ -52,6 +187,11 @@ function createMemoryPrisma({ now = new Date("2026-12-17T10:00:00.000Z") } = {})
           completedOn: null,
           version: 0,
           checkpointSequence: 0,
+          subjectId: data.subjectId ?? null,
+          taskId: data.taskId ?? null,
+          taskSubjectId: data.taskSubjectId ?? null,
+          subjectNameAtStart: data.subjectNameAtStart ?? null,
+          taskTitleAtStart: data.taskTitleAtStart ?? null,
           createdAt: copy(data.startedAt || currentTime),
           updatedAt: copy(data.startedAt || currentTime)
         };
@@ -63,7 +203,8 @@ function createMemoryPrisma({ now = new Date("2026-12-17T10:00:00.000Z") } = {})
         if (!session || session.status !== where.status || session.version !== where.version) return { count: 0 };
         applyData(session, data);
         return { count: 1 };
-      }
+      },
+      count: async ({ where = {} } = {}) => [...sessions.values()].filter(row => matchesWhere(row, where)).length
     },
     studySessionCheckpoint: {
       findUnique: async ({ where }) => copy(checkpoints.get(where.operationId) || null),
@@ -91,13 +232,19 @@ function createMemoryPrisma({ now = new Date("2026-12-17T10:00:00.000Z") } = {})
     await previous;
     const sessionSnapshot = copy([...sessions.entries()]);
     const checkpointSnapshot = copy([...checkpoints.entries()]);
+    const subjectSnapshot = copy([...subjects.entries()]);
+    const taskSnapshot = copy([...tasks.entries()]);
     try {
       return await callback(tx);
     } catch (error) {
       sessions.clear();
       checkpoints.clear();
+      subjects.clear();
+      tasks.clear();
       for (const [key, value] of sessionSnapshot) sessions.set(key, value);
       for (const [key, value] of checkpointSnapshot) checkpoints.set(key, value);
+      for (const [key, value] of subjectSnapshot) subjects.set(key, value);
+      for (const [key, value] of taskSnapshot) tasks.set(key, value);
       throw error;
     } finally {
       release();
@@ -107,7 +254,10 @@ function createMemoryPrisma({ now = new Date("2026-12-17T10:00:00.000Z") } = {})
   client.advance = milliseconds => { currentTime = new Date(currentTime.getTime() + milliseconds); };
   client.setTime = date => { currentTime = new Date(date); };
   client.failNextCheckpointCreate = () => { failCheckpointCreate = true; };
-  client.snapshot = () => ({ sessions: copy([...sessions.values()]), checkpoints: copy([...checkpoints.values()]) });
+  client.snapshot = () => ({
+    sessions: copy([...sessions.values()]), checkpoints: copy([...checkpoints.values()]),
+    subjects: copy([...subjects.values()]), tasks: copy([...tasks.values()])
+  });
   return client;
 }
 

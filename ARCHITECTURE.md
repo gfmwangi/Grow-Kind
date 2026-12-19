@@ -12,7 +12,7 @@
 
 This document describes the architecture of Grow Kind: the application as it exists today and the intended technical direction as the product grows into a larger **Personal Study OS**.
 
-Grow Kind is intended to help learners organise academic responsibilities, build sustainable study habits, understand their progress, and work towards learning goals. The current repository is the starting point: a study timer with configurable study and break durations and basic session totals.
+Grow Kind helps learners organise academic responsibilities, build sustainable study habits, and understand their progress. The current implementation includes a React study timer with a persisted session lifecycle, PostgreSQL-backed study sessions, Subjects and Tasks functionality, and study-session history and statistics. The Phase 4 migration is prepared but has not been applied; the database has not been upgraded for those models.
 
 This document is a long-term engineering reference. It distinguishes:
 
@@ -110,6 +110,11 @@ Grow-Kind/
 |   |-- data/                         # Runtime JSON aggregate data (ignored)
 |   |-- db/
 |   |   `-- prisma-client.js
+|   |-- resources/
+|   |   |-- errors.js
+|   |   |-- route-utils.js
+|   |   |-- signed-cursor.js
+|   |   `-- validation.js
 |   |-- statistics/
 |   |   |-- service.js                 # PostgreSQL aggregates and history pagination
 |   |   `-- legacy-import.js           # Backup, validation, and transactional import
@@ -121,11 +126,18 @@ Grow-Kind/
 |   |-- study-sessions/
 |   |   |-- routes.js
 |   |   `-- service.js
+|   |-- subjects/
+|   |   |-- routes.js
+|   |   `-- service.js
+|   |-- tasks/
+|   |   |-- routes.js
+|   |   `-- service.js
 |   |-- test/
 |   |   |-- legacy-statistics-import.test.js
 |   |   |-- postgres-test-database.test.js
 |   |   |-- server.test.js
 |   |   |-- statistics.test.js
+|   |   |-- subjects-tasks.test.js
 |   |   `-- study-sessions.test.js
 |   |-- test-support/
 |   |   |-- memory-prisma.js
@@ -152,6 +164,8 @@ Grow-Kind/
 |-- prisma/
 |   |-- migrations/
 |   |   |-- 20261218120000_legacy_statistics_baseline/
+|   |   |   `-- migration.sql
+|   |   |-- 20261218130000_phase4_subjects_tasks/
 |   |   |   `-- migration.sql
 |   |   |-- 20261217161142_init_study_sessions/
 |   |   |   `-- migration.sql
@@ -333,7 +347,7 @@ The following choices have been selected. Some apply to the current implementati
 | Relational database | PostgreSQL | Integrated for individual study-session lifecycle records. |
 | Database access and management | Prisma 7 ORM | Integrated with the `pg` adapter for lifecycle models, queries, and migrations. |
 
-The existing aggregate statistics endpoints continue to use JSON-file storage. PostgreSQL session records are not combined with the old aggregate counts until a separately reviewed import and cutover plan is implemented.
+The legacy `GET /api/stats` and `POST /api/sessions` endpoints continue to use JSON-file storage by default. The combined PostgreSQL statistics service and its React progress/history views are implemented, but require the prepared Phase 3.5 migration and legacy-baseline import before they can return data. The Phase 4 Subjects and Tasks APIs and study-session associations are implemented; the Phase 4 migration remains prepared and unapplied.
 
 The existing Express backend can remain in place while the application is small. A framework change is not required merely because the platform is growing.
 
@@ -509,7 +523,7 @@ The architecture is expected to evolve in stages.
 | Engineering foundation | Clear module boundaries, documented API contracts, automated tests, environment configuration, and reliable error handling. |
 | Structured persistence | Prisma 7 and PostgreSQL are integrated for individual sessions; legacy aggregate import and statistics cutover remain future work. |
 | Multi-user foundation | Authentication, authorisation, user-owned data, privacy controls, and account lifecycle. |
-| Personal Study OS | Add tasks, subjects, goals, study history, analytics, and notifications as separate application modules. |
+| Personal Study OS | Add goals, broader analytics, and notifications as separate application modules. |
 | Expanded platform | Evaluate PWA/offline support, collaboration, real-time features, integrations, and AI-assisted capabilities. |
 | Scale and operations | Improve observability, performance, deployment automation, backup/recovery, and infrastructure where usage requires it. |
 

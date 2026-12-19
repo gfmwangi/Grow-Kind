@@ -91,6 +91,9 @@ export default function SessionHistoryCard() {
             <li key={item.id}>
               <span>{item.completedOn}</span>
               <span>{formatDuration(item.actualDurationMilliseconds)} studied</span>
+              {(item.subjectNameAtStart || item.taskTitleAtStart) && (
+                <span>{[item.subjectNameAtStart, item.taskTitleAtStart].filter(Boolean).join(" · ")}</span>
+              )}
             </li>
           ))}
         </ol>

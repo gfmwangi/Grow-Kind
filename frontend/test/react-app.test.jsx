@@ -1,5 +1,5 @@
 import React from "react";
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import App from "../src/App.jsx";
 
@@ -21,13 +21,21 @@ function sessionDto(overrides = {}) {
     completedOn: null,
     version: 0,
     checkpointSequence: 0,
+    subjectId: null,
+    taskId: null,
+    taskSubjectId: null,
+    subjectNameAtStart: null,
+    taskTitleAtStart: null,
     ...overrides
   };
 }
 
-function installApi({ current = null, completeFailureOnce = false, failCurrentReadAfterLostCompletion = false, durationNotMetOnce = false, pauseFailureOnce = false, resumeFailureOnce = false, checkpointFailureOnce = false, abandonFailureOnce = false, failCurrentReadAfterLostAbandon = false, holdFirstCheckpoint = false, historyPages = [{ items: [], nextCursor: null }], historyHandler } = {}) {
+function installApi({ current = null, subjects = [], tasksBySubject = {}, startFailureOnce = false, commitStartThenLoseResponse = false, clearTaskAssociationAfterLostStart = false, activeSessionExistsOnce = false, conflictSession = null, completeFailureOnce = false, failCurrentReadAfterLostCompletion = false, durationNotMetOnce = false, pauseFailureOnce = false, resumeFailureOnce = false, checkpointFailureOnce = false, abandonFailureOnce = false, failCurrentReadAfterLostAbandon = false, holdFirstCheckpoint = false, historyPages = [{ items: [], nextCursor: null }], historyHandler } = {}) {
   let session = current;
   let completionFailed = false;
+  let startFailed = false;
+  let taskAssociationCleared = false;
+  let activeStartRejected = false;
   let currentReadFailed = false;
   let durationRejected = false;
   let pauseFailed = false;
@@ -53,7 +61,18 @@ function installApi({ current = null, completeFailureOnce = false, failCurrentRe
       const cursor = parsedUrl.searchParams.get("cursor");
       return response(cursor ? historyPages[1] : historyPages[0]);
     }
+    if (url === "/api/subjects") return response({ items: subjects });
+    if (url.startsWith("/api/subjects/") && url.includes("/tasks")) {
+      const subjectId = url.split("/")[3];
+      return response(tasksBySubject[subjectId] || { items: [], nextCursor: null });
+    }
     if (url === "/api/study-sessions/current") {
+      if (clearTaskAssociationAfterLostStart && startFailed && !taskAssociationCleared && session) {
+        // Simulate the database's task-delete action after the start committed
+        // but before the lost response is reconciled.
+        taskAssociationCleared = true;
+        session = { ...session, taskId: null, taskSubjectId: null };
+      }
       if (failCurrentReadAfterLostAbandon && abandonFailed && !abandonCurrentReadFailed) {
         abandonCurrentReadFailed = true;
         throw new TypeError("current session read unavailable after abandonment");
@@ -65,11 +84,31 @@ function installApi({ current = null, completeFailureOnce = false, failCurrentRe
       return response({ session: session?.status === "IN_PROGRESS" ? session : null });
     }
     if (url === "/api/study-sessions" && method === "POST") {
+      if (activeSessionExistsOnce && !activeStartRejected) {
+        activeStartRejected = true;
+        session = conflictSession;
+        return response({ error: "An unfinished study session already exists.", code: "ACTIVE_SESSION_EXISTS" }, 409);
+      }
+      if (startFailureOnce && !startFailed) {
+        startFailed = true;
+        throw new TypeError("start response lost");
+      }
+      const subject = subjects.find(item => item.id === body.subjectId);
+      const task = tasksBySubject[body.subjectId]?.items?.find(item => item.id === body.taskId);
       session = sessionDto({
         id: body.id,
         plannedDurationSeconds: body.plannedDurationSeconds,
+        subjectId: body.subjectId || null,
+        taskId: body.taskId || null,
+        taskSubjectId: body.taskId ? body.subjectId : null,
+        subjectNameAtStart: subject?.name || null,
+        taskTitleAtStart: task?.title || null,
         activeSegmentStartedAt: "2026-12-18T08:00:00.000Z"
       });
+      if (commitStartThenLoseResponse && !startFailed) {
+        startFailed = true;
+        throw new TypeError("start committed but response was lost");
+      }
       return response({ session, replayed: false }, 201);
     }
     const action = url.match(/\/api\/study-sessions\/[^/]+\/([^/]+)$/)?.[1];
@@ -141,7 +180,7 @@ describe("React study timer with persisted sessions", () => {
 
   it("renders completed PostgreSQL history, filters by browser date, and loads the next cursor page", async () => {
     const historyPages = [
-      { items: [{ id: "first", completedOn: "2026-12-18", actualDurationMilliseconds: 3000000 }], nextCursor: "next-page" },
+      { items: [{ id: "first", completedOn: "2026-12-18", actualDurationMilliseconds: 3000000, subjectNameAtStart: "Biology", taskTitleAtStart: "Read chapter" }], nextCursor: "next-page" },
       { items: [{ id: "second", completedOn: "2026-12-17", actualDurationMilliseconds: 1500000 }], nextCursor: null }
     ];
     const { calls } = installApi({ historyPages });
@@ -149,6 +188,7 @@ describe("React study timer with persisted sessions", () => {
 
     expect(await screen.findByText("2026-12-18")).toBeTruthy();
     expect(screen.getByText("50m studied")).toBeTruthy();
+    expect(screen.getByText("Biology · Read chapter")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Load more" }));
     expect(await screen.findByText("25m studied")).toBeTruthy();
     expect(calls.some(call => call.url.includes("cursor=next-page"))).toBe(true);
@@ -244,6 +284,212 @@ describe("React study timer with persisted sessions", () => {
     expect(await screen.findByRole("button", { name: "Resume saved session" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Abandon saved session" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Start session" })).toBeNull();
+  });
+
+  it("selects tasks from the chosen subject and sends only association IDs at start", async () => {
+    const subjects = [
+      { id: "subject-a", name: "Biology" },
+      { id: "subject-b", name: "Chemistry" }
+    ];
+    const tasksBySubject = {
+      "subject-a": { items: [{ id: "task-a", title: "Read chapter" }], nextCursor: null },
+      "subject-b": { items: [{ id: "task-b", title: "Lab notes" }], nextCursor: null }
+    };
+    const { calls, getSession } = installApi({ subjects, tasksBySubject });
+    render(<App />);
+    const subjectSelect = await screen.findByLabelText("Subject");
+    await screen.findByRole("option", { name: "Biology" });
+    fireEvent.change(subjectSelect, { target: { value: "subject-a" } });
+    const taskSelect = screen.getByLabelText("Task (optional)");
+    expect(await screen.findByRole("option", { name: "Read chapter" })).toBeTruthy();
+    expect(screen.queryByRole("option", { name: "Lab notes" })).toBeNull();
+    fireEvent.change(taskSelect, { target: { value: "task-a" } });
+    fireEvent.click(screen.getByRole("button", { name: "Start session" }));
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+
+    const start = calls.find(call => call.url === "/api/study-sessions" && call.method === "POST");
+    expect(start.body.subjectId).toBe("subject-a");
+    expect(start.body.taskId).toBe("task-a");
+    expect(start.body.subjectNameAtStart).toBeUndefined();
+    expect(start.body.taskTitleAtStart).toBeUndefined();
+    expect(getSession().subjectNameAtStart).toBe("Biology");
+    expect(getSession().taskTitleAtStart).toBe("Read chapter");
+    expect(calls.some(call => call.url === "/api/tasks/task-a" && call.method === "PATCH")).toBe(false);
+  });
+
+  it("preserves selected association IDs when a start response is lost and retried", async () => {
+    const subjects = [{ id: "subject-a", name: "Biology" }];
+    const tasksBySubject = { "subject-a": { items: [{ id: "task-a", title: "Read chapter" }], nextCursor: null } };
+    const { calls, getSession } = installApi({ subjects, tasksBySubject, startFailureOnce: true });
+    render(<App />);
+    await screen.findByRole("option", { name: "Biology" });
+    fireEvent.change(await screen.findByLabelText("Subject"), { target: { value: "subject-a" } });
+    await screen.findByRole("option", { name: "Read chapter" });
+    fireEvent.change(await screen.findByLabelText("Task (optional)"), { target: { value: "task-a" } });
+    fireEvent.click(screen.getByRole("button", { name: "Start session" }));
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(screen.getByRole("button", { name: "Pause" })).toBeTruthy();
+
+    const starts = calls.filter(call => call.url === "/api/study-sessions" && call.method === "POST");
+    expect(starts).toHaveLength(2);
+    expect(starts[0].body.id).toBe(starts[1].body.id);
+    expect(starts[0].body.subjectId).toBe("subject-a");
+    expect(starts[0].body.taskId).toBe("task-a");
+    expect(getSession().subjectId).toBe("subject-a");
+    expect(getSession().taskId).toBe("task-a");
+  });
+
+  it("reconciles a committed start after its response is lost without creating a duplicate", async () => {
+    const subjects = [{ id: "subject-a", name: "Biology" }];
+    const tasksBySubject = { "subject-a": { items: [{ id: "task-a", title: "Read chapter" }], nextCursor: null } };
+    const { calls, getSession } = installApi({ subjects, tasksBySubject, commitStartThenLoseResponse: true });
+    render(<App />);
+    await screen.findByRole("option", { name: "Biology" });
+    fireEvent.change(await screen.findByLabelText("Subject"), { target: { value: "subject-a" } });
+    await screen.findByRole("option", { name: "Read chapter" });
+    fireEvent.change(await screen.findByLabelText("Task (optional)"), { target: { value: "task-a" } });
+    fireEvent.click(screen.getByRole("button", { name: "Start session" }));
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+
+    const starts = calls.filter(call => call.url === "/api/study-sessions" && call.method === "POST");
+    expect(starts).toHaveLength(1);
+    expect(calls.some(call => call.url === "/api/study-sessions/current")).toBe(true);
+    expect(starts[0].body.subjectId).toBe("subject-a");
+    expect(starts[0].body.taskId).toBe("task-a");
+    expect(getSession().subjectId).toBe("subject-a");
+    expect(getSession().taskId).toBe("task-a");
+    expect(screen.getByRole("button", { name: "Pause" })).toBeTruthy();
+  });
+
+  it("reconciles a committed start after its task is deleted and can start with a new association", async () => {
+    const subjects = [
+      { id: "subject-a", name: "Biology" },
+      { id: "subject-b", name: "Chemistry" }
+    ];
+    const tasksBySubject = {
+      "subject-a": { items: [{ id: "task-a", title: "Read chapter" }], nextCursor: null },
+      "subject-b": { items: [{ id: "task-b", title: "Lab notes" }], nextCursor: null }
+    };
+    const { calls, getSession } = installApi({
+      subjects, tasksBySubject, commitStartThenLoseResponse: true,
+      clearTaskAssociationAfterLostStart: true
+    });
+    render(<App />);
+    await screen.findByRole("option", { name: "Biology" });
+    fireEvent.change(screen.getByLabelText("Subject"), { target: { value: "subject-a" } });
+    await screen.findByRole("option", { name: "Read chapter" });
+    fireEvent.change(screen.getByLabelText("Task (optional)"), { target: { value: "task-a" } });
+    fireEvent.click(screen.getByRole("button", { name: "Start session" }));
+
+    await screen.findByRole("button", { name: "Pause" });
+    const starts = calls.filter(call => call.url === "/api/study-sessions" && call.method === "POST");
+    expect(starts).toHaveLength(1);
+    expect(calls.some(call => call.url === "/api/study-sessions/current")).toBe(true);
+    expect(getSession().id).toBe(starts[0].body.id);
+    expect(getSession().subjectId).toBe("subject-a");
+    expect(getSession().taskId).toBeNull();
+    expect(getSession().taskSubjectId).toBeNull();
+    expect(getSession().subjectNameAtStart).toBe("Biology");
+    expect(getSession().taskTitleAtStart).toBe("Read chapter");
+
+    fireEvent.click(screen.getByRole("button", { name: "Reset" }));
+    await screen.findByRole("button", { name: "Start session" });
+    fireEvent.change(screen.getByLabelText("Subject"), { target: { value: "subject-b" } });
+    await screen.findByRole("option", { name: "Lab notes" });
+    fireEvent.change(screen.getByLabelText("Task (optional)"), { target: { value: "task-b" } });
+    fireEvent.click(screen.getByRole("button", { name: "Start session" }));
+    await screen.findByRole("button", { name: "Pause" });
+
+    const allStarts = calls.filter(call => call.url === "/api/study-sessions" && call.method === "POST");
+    expect(allStarts).toHaveLength(2);
+    expect(allStarts[1].body.subjectId).toBe("subject-b");
+    expect(allStarts[1].body.taskId).toBe("task-b");
+    expect(getSession().subjectId).toBe("subject-b");
+    expect(getSession().taskId).toBe("task-b");
+  });
+
+  it("allows a different association after an active-session start rejection is resolved", async () => {
+    const subjects = [
+      { id: "subject-a", name: "Biology" },
+      { id: "subject-b", name: "Chemistry" }
+    ];
+    const tasksBySubject = {
+      "subject-a": { items: [{ id: "task-a", title: "Read chapter" }], nextCursor: null },
+      "subject-b": { items: [{ id: "task-b", title: "Lab notes" }], nextCursor: null }
+    };
+    const conflictSession = sessionDto({
+      id: "3b0767c2-87cf-42f9-9f5a-84fca4ddc410",
+      subjectId: "subject-b", taskId: "task-b", taskSubjectId: "subject-b",
+      subjectNameAtStart: "Chemistry", taskTitleAtStart: "Lab notes"
+    });
+    const { calls, getSession } = installApi({ subjects, tasksBySubject, activeSessionExistsOnce: true, conflictSession });
+    render(<App />);
+    const initialStart = await screen.findByRole("button", { name: "Start session" }, { timeout: 5000 });
+    await waitFor(() => expect(initialStart.disabled).toBe(false), { timeout: 5000 });
+    fireEvent.click(initialStart);
+    fireEvent.click(await screen.findByRole("button", { name: "Abandon saved session" }, { timeout: 5000 }));
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(getSession().status).toBe("ABANDONED");
+
+    await screen.findByRole("option", { name: "Biology" });
+    fireEvent.change(screen.getByLabelText("Subject"), { target: { value: "subject-a" } });
+    await screen.findByRole("option", { name: "Read chapter" });
+    fireEvent.change(screen.getByLabelText("Task (optional)"), { target: { value: "task-a" } });
+    fireEvent.click(screen.getByRole("button", { name: "Start session" }));
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+
+    const starts = calls.filter(call => call.url === "/api/study-sessions" && call.method === "POST");
+    expect(starts).toHaveLength(2);
+    expect(starts[0].body.subjectId).toBeUndefined();
+    expect(starts[1].body.subjectId).toBe("subject-a");
+    expect(starts[1].body.taskId).toBe("task-a");
+    expect(getSession().status).toBe("IN_PROGRESS");
+    expect(getSession().subjectId).toBe("subject-a");
+    expect(getSession().taskId).toBe("task-a");
+  });
+
+  it("displays the recovered session task when it is outside the first task page", async () => {
+    const current = sessionDto({
+      subjectId: "subject-a", taskId: "task-later", taskSubjectId: "subject-a",
+      subjectNameAtStart: "Biology", taskTitleAtStart: "Read the final chapter"
+    });
+    installApi({
+      current,
+      subjects: [{ id: "subject-a", name: "Biology" }],
+      tasksBySubject: {
+        "subject-a": { items: [{ id: "task-first", title: "Read the first chapter" }], nextCursor: "more-tasks" }
+      }
+    });
+    render(<App />);
+    expect(await screen.findByRole("button", { name: "Resume saved session" })).toBeTruthy();
+    const taskSelect = await screen.findByLabelText("Task (optional)");
+    expect(await screen.findByRole("option", { name: "Read the final chapter" })).toBeTruthy();
+    expect(taskSelect.value).toBe("task-later");
+    expect(taskSelect.disabled).toBe(true);
+    await screen.findByRole("option", { name: "Read the first chapter" });
+    expect(screen.getByRole("button", { name: "Load more tasks" }).disabled).toBe(true);
+    expect(screen.getByRole("option", { name: "Read the first chapter" })).toBeTruthy();
+  });
+
+  it("restores and keeps recovered session associations without starting a new record", async () => {
+    const current = sessionDto({
+      subjectId: "subject-a", taskId: "task-a", taskSubjectId: "subject-a",
+      subjectNameAtStart: "Biology", taskTitleAtStart: "Read chapter"
+    });
+    const { calls } = installApi({
+      current,
+      subjects: [{ id: "subject-a", name: "Biology" }],
+      tasksBySubject: { "subject-a": { items: [{ id: "task-a", title: "Read chapter" }], nextCursor: null } }
+    });
+    render(<App />);
+    expect(await screen.findByRole("button", { name: "Resume saved session" })).toBeTruthy();
+    await screen.findByRole("option", { name: "Read chapter" });
+    expect(screen.getByLabelText("Subject").value).toBe("subject-a");
+    expect(screen.getByLabelText("Task (optional)").value).toBe("task-a");
+    fireEvent.click(screen.getByRole("button", { name: "Resume saved session" }));
+    await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+    expect(calls.filter(call => call.url === "/api/study-sessions" && call.method === "POST")).toHaveLength(0);
+    expect(calls.filter(call => call.url.endsWith("/resume"))).toHaveLength(1);
   });
 
   it("abandons an active study session through reset", async () => {
