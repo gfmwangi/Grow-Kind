@@ -12,10 +12,12 @@ The project currently begins with a simple study timer. Over time, Grow Kind is 
 - Lets users choose different study and break durations.
 - Stops at the end of each phase and waits for the learner to choose what happens next.
 - Plays a short sound when a timer phase ends.
-- Counts completed study sessions.
+- Records individual study sessions in PostgreSQL, including pause, resume, recovery, completion and abandonment.
+- Lets learners create, view, edit and delete subjects and tasks, and associate a study session with a subject or task.
+- Shows completed-session statistics and history through the PostgreSQL APIs; these views require the prepared Phase 3.5 migration and legacy-baseline import before they are available in a deployment.
 - Saves timer lengths and the sound preference in the browser.
-- Saves completed-session totals in `backend/data/sessions.json` on the computer running the backend.
-- Provides a backend health-check endpoint and study-session statistics endpoints.
+- Retains the legacy aggregate statistics API backed by a server-side JSON file until the separately authorized Phase 3.5 cutover.
+- Provides health, study-session, subject and task API endpoints through Express.
 
 ## Technology stack
 
@@ -23,7 +25,7 @@ The current application uses:
 
 - **Frontend:** React, JavaScript, and CSS, built with Vite.
 - **Backend:** Node.js and Express.
-- **Data storage:** Browser storage for timer preferences and a JSON file for completed-session totals.
+- **Data storage:** Browser storage for timer preferences, PostgreSQL via Prisma 7 for individual study sessions, subjects and tasks, and a server-side JSON file for legacy aggregate totals.
 
 Express serves the Vite production build and the existing JSON API. During development, Vite serves the React frontend and proxies `/api` requests to Express.
 
@@ -139,6 +141,10 @@ A successful response is:
 | `GET` | `/api/health` | Checks that the backend is available. |
 | `GET` | `/api/stats?date=YYYY-MM-DD` | Returns all-time and requested-day study-session counts. |
 | `POST` | `/api/sessions` | Increments the session counts when a study session finishes. |
+| `POST` | `/api/study-sessions` | Starts an individual session, optionally associated with a subject and task. |
+| `GET` | `/api/study-sessions/current` | Retrieves the deployment's unfinished session for recovery. |
+| `GET` | `/api/study-sessions/history` | Lists completed individual study sessions. |
+| `GET`, `POST`, `PATCH`, `DELETE` | `/api/subjects` and `/api/tasks` | Manages subjects and tasks; see [API.md](API.md) for all routes and filters. |
 
 The `POST /api/sessions` endpoint expects a JSON request body in this format:
 
@@ -184,7 +190,7 @@ These documents describe the intended direction of the project. The implementati
 
 ## Project direction
 
-Grow Kind will evolve incrementally. Possible future areas include study planning, tasks and subjects, goals, session history, progress analytics, personalisation, and synchronisation across devices.
+Grow Kind will evolve incrementally. Subjects, tasks and individual session history are implemented. Possible future areas include study planning, goals, broader progress analytics, personalisation, and synchronisation across devices.
 
 Future technologies and features will be introduced when they solve a clear product or engineering need. The project will prioritise maintainability, accessibility, privacy, reliability, and a useful experience for learners.
 

@@ -13,6 +13,51 @@ enum StudySessionStatus {
   ABANDONED
 }
 
+enum TaskStatus {
+  TODO
+  IN_PROGRESS
+  COMPLETED
+}
+
+enum TaskPriority {
+  LOW
+  MEDIUM
+  HIGH
+}
+
+model Subject {
+  id        String   @id @default(uuid()) @db.Uuid
+  name      String
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt DateTime @updatedAt @db.Timestamptz(3)
+
+  tasks         Task[]
+  studySessions StudySession[]
+
+  @@index([name])
+}
+
+model Task {
+  id          String       @id @default(uuid()) @db.Uuid
+  subjectId   String       @db.Uuid
+  title       String
+  description String?
+  priority    TaskPriority @default(MEDIUM)
+  status      TaskStatus   @default(TODO)
+  dueDate     DateTime?    @db.Date
+  completedAt DateTime?    @db.Timestamptz(3)
+  createdAt   DateTime     @default(now()) @db.Timestamptz(3)
+  updatedAt   DateTime     @updatedAt @db.Timestamptz(3)
+
+  subject       Subject        @relation(fields: [subjectId], references: [id], onDelete: Restrict)
+  studySessions StudySession[]
+
+  // The composite key lets a study session reference a task and its subject together.
+  @@unique([id, subjectId])
+  @@index([subjectId, status, dueDate, id])
+  @@index([status, dueDate, id])
+}
+
 model StudySession {
   id                                  String             @id @default(uuid()) @db.Uuid
   startedAt                           DateTime           @default(now()) @db.Timestamptz(3)
@@ -25,14 +70,23 @@ model StudySession {
   completedOn                         DateTime?          @db.Date
   version                             Int                @default(0)
   checkpointSequence                  Int                @default(0)
+  subjectId                           String?            @db.Uuid
+  taskId                              String?            @db.Uuid
+  taskSubjectId                       String?            @db.Uuid
+  subjectNameAtStart                  String?
+  taskTitleAtStart                    String?
   createdAt                           DateTime           @default(now()) @db.Timestamptz(3)
   updatedAt                           DateTime           @updatedAt @db.Timestamptz(3)
 
   checkpoints StudySessionCheckpoint[]
+  subject     Subject?                 @relation(fields: [subjectId], references: [id], onDelete: SetNull)
+  task        Task?                    @relation(fields: [taskId, taskSubjectId], references: [id, subjectId], onDelete: SetNull, onUpdate: Restrict)
 
   @@index([status, startedAt])
   @@index([status, completedOn])
   @@index([status, completedOn, endedAt, id])
+  @@index([subjectId, status, completedOn])
+  @@index([taskId, status, completedOn])
 }
 
 model StudySessionCheckpoint {
@@ -49,17 +103,17 @@ model StudySessionCheckpoint {
 }
 
 model LegacyStatisticsBaseline {
-  id           String                       @id @default("legacy-json-v1") @db.VarChar(64)
-  sourceSha256 String                       @unique @db.Char(64)
+  id            String                       @id @default("legacy-json-v1") @db.VarChar(64)
+  sourceSha256  String                       @unique @db.Char(64)
   totalSessions Int
-  cutoverOn    DateTime                     @db.Date
-  importedAt   DateTime                     @default(now()) @db.Timestamptz(3)
-  dailyCounts  LegacyStatisticsDailyCount[]
+  cutoverOn     DateTime                     @db.Date
+  importedAt    DateTime                     @default(now()) @db.Timestamptz(3)
+  dailyCounts   LegacyStatisticsDailyCount[]
 }
 
 model LegacyStatisticsDailyCount {
-  baselineId String                  @db.VarChar(64)
-  date       DateTime                @db.Date
+  baselineId String                   @db.VarChar(64)
+  date       DateTime                 @db.Date
   sessions   Int
   baseline   LegacyStatisticsBaseline @relation(fields: [baselineId], references: [id], onDelete: Restrict)
 

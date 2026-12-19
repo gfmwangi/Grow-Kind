@@ -261,6 +261,47 @@ body[data-phase="break"] .progress-ring-value {
   width: 100%;
 }
 
+.session-associations {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  width: 100%;
+  margin: 18px 0;
+  color: var(--muted);
+  font-size: 12px;
+  text-align: left;
+}
+
+.session-associations label {
+  display: grid;
+  gap: 6px;
+}
+
+.session-associations select {
+  width: 100%;
+  min-height: 42px;
+  padding: 0 10px;
+  border: 1px solid rgba(57, 72, 59, 0.2);
+  border-radius: 9px;
+  background: #fff;
+  color: var(--ink);
+  font: inherit;
+}
+
+.session-associations select:focus-visible {
+  outline: 3px solid rgba(113, 135, 103, 0.35);
+  outline-offset: 2px;
+}
+
+.association-message {
+  grid-column: 1 / -1;
+  margin: 0;
+}
+
+.history-list li span:nth-child(3) {
+  color: var(--muted);
+}
+
 .completion-actions {
   flex-wrap: wrap;
 }

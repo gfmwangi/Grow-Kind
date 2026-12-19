@@ -124,9 +124,13 @@ Starts a session. Generate `id` once and reuse it if the start request must be r
 ```json
 {
   "id": "11111111-1111-4111-8111-111111111111",
-  "plannedDurationSeconds": 1500
+  "plannedDurationSeconds": 1500,
+  "subjectId": "22222222-2222-4222-8222-222222222222",
+  "taskId": "33333333-3333-4333-8333-333333333333"
 }
 ```
+
+`subjectId` and `taskId` are optional. A session may be unassociated, associated with a subject, or associated with a task and its subject. `taskId` requires `subjectId`; both values must identify existing records, and the task must belong to that subject. The server reads subject names and task titles from PostgreSQL and stores them with the session as `subjectNameAtStart` and `taskTitleAtStart` snapshots. Client-supplied names and titles are not used. Invalid or mismatched associations return `400`; missing records return `404`.
 
 **New session — `201 Created`:**
 
@@ -145,12 +149,17 @@ Starts a session. Generate `id` once and reuse it if the start request must be r
     "endedAt": null,
     "completedOn": null,
     "version": 0,
-    "checkpointSequence": 0
+    "checkpointSequence": 0,
+    "subjectId": "22222222-2222-4222-8222-222222222222",
+    "taskId": "33333333-3333-4333-8333-333333333333",
+    "taskSubjectId": "22222222-2222-4222-8222-222222222222",
+    "subjectNameAtStart": "Biology",
+    "taskTitleAtStart": "Read chapter"
   }
 }
 ```
 
-Retrying the same ID with the same planned duration returns `200 OK` and the existing session with `replayed: true`. Reusing the ID with a different duration, or starting while another session is unfinished, returns `409 Conflict`.
+Retrying the same ID with the same planned duration and association IDs returns `200 OK` and the existing session with `replayed: true`. Reusing the ID with a different duration or association returns `409 Conflict`; the original session and snapshots are not changed. Starting while another session is unfinished also returns `409 Conflict`.
 
 ### `GET /api/study-sessions/current`
 
@@ -160,7 +169,7 @@ Returns the deployment's unfinished session, including a paused session, or `nul
 { "session": null }
 ```
 
-The session object uses the fields shown in the start response. `activeSegmentStartedAt` is `null` while paused. On recovery, the client must offer a choice; the API does not resume a session automatically.
+The session object uses the fields shown in the start response, including association IDs and snapshots. Existing unassociated sessions return `null` for those fields. `activeSegmentStartedAt` is `null` while paused. On recovery, the client must offer a choice; the API does not resume a session automatically.
 
 ### `POST /api/study-sessions/{id}/pause`
 
@@ -257,6 +266,52 @@ Abandons an unfinished session, for example when the learner resets or intention
 
 All lifecycle errors use JSON with an `error` message and a machine-readable `code`. Validation errors return `400`; missing sessions return `404`; invalid transitions, active-session conflicts, and stale versions or sequences return `409`; database or transaction failures return `503`. Storage failures do not expose credentials, SQL, or stack traces and do not report uncommitted changes as successful. Offline session synchronization is not supported.
 
+## Subjects and tasks API
+
+Subject and task records are stored in PostgreSQL. Subject names are trimmed and must contain 1–100 characters. Task titles are trimmed and must contain 1–200 characters. Task descriptions may be `null` or trimmed text up to 5,000 characters. Longer values are rejected with `400 VALIDATION_ERROR`; they are never truncated. Errors use `{ "error": "...", "code": "..." }`; missing records return `404`, conflicts return `409`, and storage failures return `503`.
+
+### Subjects
+
+| Method | Endpoint | Behavior |
+|---|---|---|
+| `GET` | `/api/subjects` | Returns `{ "items": [...] }`, ordered by name and ID. |
+| `POST` | `/api/subjects` | Creates a subject from `{ "name": "Biology" }`; returns `201` and `{ "subject": {...} }`. |
+| `GET` | `/api/subjects/{id}` | Returns `{ "subject": {...} }`. |
+| `PATCH` | `/api/subjects/{id}` | Renames a subject using `{ "name": "Life Science" }`. |
+| `DELETE` | `/api/subjects/{id}` | Deletes a subject only when no tasks reference it; otherwise returns `409` with `SUBJECT_HAS_TASKS`. |
+
+### Tasks
+
+| Method | Endpoint | Behavior |
+|---|---|---|
+| `GET` | `/api/tasks` | Returns a filtered, cursor-paginated task list. |
+| `GET` | `/api/subjects/{subjectId}/tasks` | Returns the task list restricted to that subject. |
+| `POST` | `/api/subjects/{subjectId}/tasks` | Creates a task under the subject; returns `201` and `{ "task": {...} }`. |
+| `GET` | `/api/tasks/{id}` | Returns `{ "task": {...} }`. |
+| `PATCH` | `/api/tasks/{id}` | Updates supplied task fields. Set status to `COMPLETED` to complete the task. |
+| `DELETE` | `/api/tasks/{id}` | Deletes a task while the database clears only its task reference from linked sessions; session subject references and snapshots remain. |
+
+Task creation accepts `title` (required), `description`, `priority`, `status`, and `dueDate`. Description and due date may be `null`; due dates use a real `YYYY-MM-DD` calendar date. Status values are `TODO`, `IN_PROGRESS`, and `COMPLETED`; priority values are `LOW`, `MEDIUM`, and `HIGH`. Defaults are `TODO` and `MEDIUM`. The server sets `completedAt` when status changes to `COMPLETED` and clears it when status changes to an incomplete value. Clients cannot set snapshot or completion timestamp fields directly.
+
+Task updates may include `title`, `description`, `priority`, `status`, `dueDate`, and `subjectId`. Reassigning a task after a study session references it returns `409` with `TASK_SUBJECT_LOCKED`. Task CRUD endpoints do not modify study-session associations. Session associations are supported by `POST /api/study-sessions`: clients may supply `subjectId`, or both `subjectId` and `taskId`; the server validates ownership and stores trusted name/title snapshots. See the lifecycle start endpoint above.
+
+`GET /api/tasks` and the subject-scoped list accept these query parameters:
+
+| Name | Meaning |
+|---|---|
+| `subjectId` | Filter by subject UUID. |
+| `status` | `TODO`, `IN_PROGRESS`, or `COMPLETED`. |
+| `priority` | `LOW`, `MEDIUM`, or `HIGH`. |
+| `dueFrom`, `dueTo` | Optional inclusive due-date bounds; either bound may be supplied alone. |
+| `dueState` | `upcoming` or `overdue`; both exclude completed tasks. |
+| `asOf` | Real `YYYY-MM-DD` date required with `dueState`. Upcoming means due on or after this date; overdue means due before it. |
+| `limit` | Page size from `1` through `100`; defaults to `20`. |
+| `cursor` | Signed cursor returned as `nextCursor` for the next page. |
+
+Tasks are ordered by due date ascending, undated tasks last, then ID ascending. Cursors are HMAC-SHA256 signed, validated before their values are used, and bound to the normalized filters. Malformed, modified, or filter-mismatched cursors return `400` with `VALIDATION_ERROR`; they do not restart at the first page. The signing key is `GROW_KIND_HISTORY_CURSOR_SECRET` (at least 32 UTF-8 bytes), shared with study-history cursors. If unset, the process uses a cryptographically random in-memory key, so cursors may become invalid after restart and are not shared across server processes.
+
+Subject deletion is restricted while tasks exist. Task deletion does not manually change study-session rows; the database referential action clears `taskId` and its composite subject-pair column while retaining the session’s independent `subjectId` and historical name/title snapshots.
+
 ## Study-session statistics and history
 
 These read endpoints use PostgreSQL. Statistics require the legacy baseline to have been imported; history contains only individual PostgreSQL records and requires the Phase 3.5 migration. Neither endpoint creates historical session records.
@@ -305,14 +360,19 @@ Configure `GROW_KIND_HISTORY_CURSOR_SECRET` with a secret containing at least 32
       "endedAt": "2026-12-18T11:00:00.000Z",
       "plannedDurationSeconds": 1500,
       "actualDurationSeconds": 1500,
-      "actualDurationMilliseconds": 1500725
+      "actualDurationMilliseconds": 1500725,
+      "subjectId": "22222222-2222-4222-8222-222222222222",
+      "taskId": "33333333-3333-4333-8333-333333333333",
+      "taskSubjectId": "22222222-2222-4222-8222-222222222222",
+      "subjectNameAtStart": "Biology",
+      "taskTitleAtStart": "Read chapter"
     }
   ],
   "nextCursor": null
 }
 ```
 
-History does not include imported aggregates, abandoned sessions, or unfinished sessions. Invalid filters, limits, or cursors return `400` with code `VALIDATION_ERROR`.
+History includes the session's subject/task IDs and the trusted `subjectNameAtStart` and `taskTitleAtStart` snapshots. These fields are `null` for sessions without the corresponding association and remain available after related records are renamed or deleted. History does not include imported aggregates, abandoned sessions, or unfinished sessions. Invalid filters, limits, or cursors return `400` with code `VALIDATION_ERROR`.
 
 ## Statistics compatibility during transition
 

@@ -177,7 +177,9 @@ function createStatisticsService(prisma, { cursorSecret: configuredCursorSecret 
       take: limit + 1,
       select: {
         id: true, completedOn: true, endedAt: true, plannedDurationSeconds: true,
-        actualDurationSeconds: true, activeDurationRemainderMilliseconds: true
+        actualDurationSeconds: true, activeDurationRemainderMilliseconds: true,
+        subjectId: true, taskId: true, taskSubjectId: true,
+        subjectNameAtStart: true, taskTitleAtStart: true
       }
     });
     const hasMore = records.length > limit;
@@ -189,7 +191,12 @@ function createStatisticsService(prisma, { cursorSecret: configuredCursorSecret 
         endedAt: session.endedAt.toISOString(),
         plannedDurationSeconds: session.plannedDurationSeconds,
         actualDurationSeconds: session.actualDurationSeconds,
-        actualDurationMilliseconds: session.actualDurationSeconds * 1000 + session.activeDurationRemainderMilliseconds
+        actualDurationMilliseconds: session.actualDurationSeconds * 1000 + session.activeDurationRemainderMilliseconds,
+        subjectId: session.subjectId ?? null,
+        taskId: session.taskId ?? null,
+        taskSubjectId: session.taskSubjectId ?? null,
+        subjectNameAtStart: session.subjectNameAtStart ?? null,
+        taskTitleAtStart: session.taskTitleAtStart ?? null
       })),
       nextCursor: hasMore ? encodeCursor(page[page.length - 1], filters, signingSecret) : null
     };

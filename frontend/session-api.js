@@ -69,6 +69,16 @@
     return requestJson("/api/study-sessions/current", { method: "GET" }, fetchImpl);
   }
 
+  function getSubjects(fetchImpl = globalThis.fetch) {
+    return requestJson("/api/subjects", { method: "GET" }, fetchImpl);
+  }
+
+  function getSubjectTasks(subjectId, { limit = 100, cursor } = {}, fetchImpl = globalThis.fetch) {
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (cursor) params.set("cursor", cursor);
+    return requestJson(`/api/subjects/${encodeURIComponent(subjectId)}/tasks?${params}`, { method: "GET" }, fetchImpl);
+  }
+
   function getStudyStatistics({ from, to } = {}, fetchImpl = globalThis.fetch) {
     const params = new URLSearchParams();
     if (from) params.set("from", from);
@@ -85,8 +95,13 @@
     return requestJson(`/api/study-sessions/history?${params}`, { method: "GET" }, fetchImpl);
   }
 
-  function startStudySession(id, plannedDurationSeconds, fetchImpl = globalThis.fetch) {
-    return postJson("/api/study-sessions", { id, plannedDurationSeconds }, fetchImpl);
+  function startStudySession(id, plannedDurationSeconds, associations = {}, fetchImpl = globalThis.fetch) {
+    const { subjectId = null, taskId = null } = associations || {};
+    return postJson("/api/study-sessions", {
+      id, plannedDurationSeconds,
+      ...(subjectId ? { subjectId } : {}),
+      ...(taskId ? { taskId } : {})
+    }, fetchImpl);
   }
 
   function pauseStudySession(id, expectedVersion, fetchImpl = globalThis.fetch) {
@@ -113,6 +128,8 @@
     SessionApiError,
     postCompletedSession,
     getCurrentStudySession,
+    getSubjects,
+    getSubjectTasks,
     getStudyStatistics,
     getStudySessionHistory,
     startStudySession,

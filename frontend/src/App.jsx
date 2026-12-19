@@ -46,6 +46,14 @@ export default function App() {
   const [statsMessage, setStatsMessage] = useState("Loading totals...");
   const [timerNote, setTimerNote] = useState(() => getStudyBreakMessage(loadSettings().breakMinutes));
   const studySession = useStudySession();
+  const [subjects, setSubjects] = useState([]);
+  const [selectedSubjectId, setSelectedSubjectId] = useState("");
+  const [tasks, setTasks] = useState([]);
+  const [selectedTaskId, setSelectedTaskId] = useState("");
+  const [tasksCursor, setTasksCursor] = useState(null);
+  const [tasksLoading, setTasksLoading] = useState(false);
+  const [associationMessage, setAssociationMessage] = useState("");
+  const taskRequestVersion = useRef(0);
   const [completionPending, setCompletionPending] = useState(false);
   const [completionFailed, setCompletionFailed] = useState(false);
   const [timer, setTimer] = useState(() => createTimerState(settings));
@@ -70,6 +78,68 @@ export default function App() {
       setStatsMessage("Could not load progress. Check that the statistics service is available.");
     }
   }, []);
+
+  useEffect(() => {
+    let mounted = true;
+    window.GrowKindSessionApi.getSubjects()
+      .then(result => { if (mounted) setSubjects(result.items); })
+      .catch(() => { if (mounted) setAssociationMessage("Subjects are unavailable. You can still study without an association."); });
+    return () => { mounted = false; };
+  }, []);
+
+  useEffect(() => {
+    if (!studySession.recoveryRequired || !studySession.session) return;
+    setSelectedSubjectId(studySession.session.subjectId || "");
+    setSelectedTaskId(studySession.session.taskId || "");
+  }, [studySession.recoveryRequired, studySession.session?.id]);
+
+  useEffect(() => {
+    const requestVersion = ++taskRequestVersion.current;
+    setTasks([]);
+    setTasksCursor(null);
+    setSelectedTaskId(current => current && selectedSubjectId ? current : "");
+    if (!selectedSubjectId) {
+      setTasksLoading(false);
+      return undefined;
+    }
+    setTasksLoading(true);
+    setAssociationMessage("");
+    window.GrowKindSessionApi.getSubjectTasks(selectedSubjectId)
+      .then(page => {
+        if (requestVersion !== taskRequestVersion.current) return;
+        setTasks(page.items);
+        setTasksCursor(page.nextCursor);
+      })
+      .catch(() => {
+        if (requestVersion === taskRequestVersion.current) setAssociationMessage("Tasks for this subject could not be loaded.");
+      })
+      .finally(() => { if (requestVersion === taskRequestVersion.current) setTasksLoading(false); });
+    return () => { taskRequestVersion.current += 1; };
+  }, [selectedSubjectId]);
+
+  async function loadMoreTasks() {
+    if (!selectedSubjectId || !tasksCursor || tasksLoading) return;
+    const subjectId = selectedSubjectId;
+    const requestVersion = taskRequestVersion.current;
+    setTasksLoading(true);
+    try {
+      const page = await window.GrowKindSessionApi.getSubjectTasks(subjectId, { cursor: tasksCursor });
+      if (requestVersion !== taskRequestVersion.current || subjectId !== selectedSubjectId) return;
+      setTasks(current => [...current, ...page.items]);
+      setTasksCursor(page.nextCursor);
+    } catch {
+      if (requestVersion === taskRequestVersion.current) setAssociationMessage("More tasks could not be loaded. Try again.");
+    } finally {
+      if (requestVersion === taskRequestVersion.current) setTasksLoading(false);
+    }
+  }
+
+  function selectedAssociations() {
+    return {
+      subjectId: selectedSubjectId || null,
+      taskId: selectedSubjectId && selectedTaskId ? selectedTaskId : null
+    };
+  }
 
   timerRef.current = timer;
 
@@ -182,7 +252,7 @@ export default function App() {
           const resumed = await studySession.resume(false);
           initializedSessionId.current = resumed.id;
         } else {
-          const created = await studySession.start(currentTimer.phaseLengthSeconds);
+          const created = await studySession.start(currentTimer.phaseLengthSeconds, selectedAssociations());
           initializedSessionId.current = created.id;
         }
         if (startTimer(currentTimer, Date.now())) {
@@ -227,7 +297,7 @@ export default function App() {
       actionPending.current = true;
       try {
         setTimerNote("Saving the next study session...");
-        const created = await studySession.start(settings.studyMinutes * 60);
+        const created = await studySession.start(settings.studyMinutes * 60, selectedAssociations());
         initializedSessionId.current = created.id;
         resetTimer(current, settings.studyMinutes, settings.breakMinutes);
         setCompletionFailed(false);
@@ -287,6 +357,12 @@ export default function App() {
   const completion = timer.completion;
   const serverCompleted = studySession.session?.status === "COMPLETED";
   const visibleTimer = completionPending ? { ...timer, completion: null } : timer;
+  const recoverySession = studySession.ready && studySession.recoveryRequired
+    && studySession.session?.status === "IN_PROGRESS" && !completion
+    ? studySession.session : null;
+  const recoveryTask = recoverySession?.taskId && !tasks.some(task => task.id === recoverySession.taskId)
+    ? { id: recoverySession.taskId, title: recoverySession.taskTitleAtStart || "Saved task" }
+    : null;
 
   return (
     <div className="page-shell">
@@ -316,7 +392,8 @@ export default function App() {
             completionFailed={completionFailed}
             completionConfirmed={serverCompleted}
             controlsDisabled={!studySession.ready || studySession.busy || actionPending.current}
-            recoverySession={studySession.ready && studySession.recoveryRequired && studySession.session?.status === "IN_PROGRESS" && !completion ? studySession.session : null}
+            recoverySession={recoverySession}
+            recoveryTask={recoveryTask}
             onToggle={toggleTimer}
             onReset={resetCurrentTimer}
             onContinue={continueWithPhase}
@@ -355,6 +432,17 @@ export default function App() {
             }}
             sessionFeedback={studySession.message.startsWith("Saving study-time checkpoint") || studySession.message.startsWith("Study time checkpoint") ? studySession.message : ""}
             allowStudyTransition={completion?.phase !== "study" || serverCompleted}
+            subjects={subjects}
+            selectedSubjectId={selectedSubjectId}
+            tasks={tasks}
+            selectedTaskId={selectedTaskId}
+            tasksLoading={tasksLoading}
+            hasMoreTasks={Boolean(tasksCursor)}
+            associationMessage={associationMessage}
+            associationsDisabled={studySession.session?.status === "IN_PROGRESS" || studySession.busy || actionPending.current}
+            onSubjectChange={value => { setSelectedSubjectId(value); setSelectedTaskId(""); }}
+            onTaskChange={setSelectedTaskId}
+            onLoadMoreTasks={loadMoreTasks}
           />
           <aside className="side-column" aria-label="Session details and timer settings">
             <StatsCard stats={stats} message={statsMessage} />

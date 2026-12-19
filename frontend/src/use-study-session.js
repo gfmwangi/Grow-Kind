@@ -16,6 +16,10 @@ function isUncertain(error) {
     || error?.code === "CONCURRENT_UPDATE";
 }
 
+function isDefinitiveStartRejection(error) {
+  return Number.isInteger(error?.status) && error.status >= 400 && error.status < 500;
+}
+
 export default function useStudySession() {
   const [session, setSession] = useState(null);
   const [recoveryRequired, setRecoveryRequired] = useState(false);
@@ -59,37 +63,62 @@ export default function useStudySession() {
     return () => { mounted = false; };
   }, []);
 
-  const start = useCallback(async (plannedDurationSeconds) => {
+  const start = useCallback(async (plannedDurationSeconds, associations = {}) => {
     setBusy(true);
     setMessage("Saving your study session...");
+    const normalizedAssociations = {
+      subjectId: associations.subjectId || null,
+      taskId: associations.taskId || null
+    };
     const pending = pendingStart.current;
-    const id = pending?.plannedDurationSeconds === plannedDurationSeconds ? pending.id : createId();
-    if (pending && pending.plannedDurationSeconds !== plannedDurationSeconds) {
+    const pendingMatches = pending?.plannedDurationSeconds === plannedDurationSeconds
+      && pending.subjectId === normalizedAssociations.subjectId
+      && pending.taskId === normalizedAssociations.taskId;
+    const id = pendingMatches ? pending.id : createId();
+    if (pending && !pendingMatches) {
       setBusy(false);
-      setMessage("A previous start is awaiting confirmation. Reconnect and retry it before changing the study duration.");
+      setMessage("A previous start is awaiting confirmation. Reconnect and retry it before changing the study details.");
       throw new Error("A study session start is awaiting confirmation.");
     }
+    let startWasDefinitivelyRejected = false;
     try {
       if (pending) {
         const current = await refreshCurrent();
         if (current?.id === id) {
+          // Deleting an associated record can clear foreign keys after this
+          // start committed. The matching ID identifies that operation; keep
+          // the server's current associations and historical snapshots.
           sessionRef.current = current;
           setSession(current);
           setRecoveryRequired(false);
           pendingStart.current = null;
+          setMessage("Study session saved. Timer started.");
           return current;
         }
       }
-      pendingStart.current = { id, plannedDurationSeconds };
+      pendingStart.current = { id, plannedDurationSeconds, ...normalizedAssociations };
       let result;
       try {
-        result = await api.startStudySession(id, plannedDurationSeconds);
+        result = await api.startStudySession(id, plannedDurationSeconds, normalizedAssociations);
       } catch (error) {
-        if (!isUncertain(error)) throw error;
-        pendingStart.current = { id, plannedDurationSeconds };
+        if (!isUncertain(error)) {
+          startWasDefinitivelyRejected = isDefinitiveStartRejection(error);
+          throw error;
+        }
+        pendingStart.current = { id, plannedDurationSeconds, ...normalizedAssociations };
         const current = await refreshCurrent();
-        if (current?.id === id) result = { session: current };
-        else result = await api.startStudySession(id, plannedDurationSeconds);
+        if (current?.id === id) {
+          // Reconcile by ID; task/subject deletion may have nulled relation
+          // fields while preserving the server's start-time snapshots.
+          result = { session: current };
+        } else {
+          try {
+            result = await api.startStudySession(id, plannedDurationSeconds, normalizedAssociations);
+          } catch (retryError) {
+            startWasDefinitivelyRejected = isDefinitiveStartRejection(retryError);
+            throw retryError;
+          }
+        }
       }
       sessionRef.current = result.session;
       setSession(result.session);
@@ -98,6 +127,8 @@ export default function useStudySession() {
       setMessage("Study session saved. Timer started.");
       return result.session;
     } catch (error) {
+      // Only the start endpoint's explicit 4xx response proves no start was created.
+      if (startWasDefinitivelyRejected) pendingStart.current = null;
       if (error?.code === "ACTIVE_SESSION_EXISTS") {
         const current = await refreshCurrent().catch(() => null);
         if (current) setRecoveryRequired(true);

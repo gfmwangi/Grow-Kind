@@ -62,14 +62,20 @@ function createStudySessionRouter(getService, getStatisticsService = getService)
   }, getStatisticsService));
 
   router.post("/", (request, response, next) => serviceFor(request, response, next, async (service) => {
-    const { id, plannedDurationSeconds } = request.body || {};
+    const { id, plannedDurationSeconds, subjectId = null, taskId = null } = request.body || {};
     if (!isUuid(id)) {
       return { status: 400, body: { error: "id must be a UUID that is reused when retrying start.", code: "VALIDATION_ERROR" } };
     }
     if (!Number.isInteger(plannedDurationSeconds) || plannedDurationSeconds < 60 || plannedDurationSeconds > 10800) {
       return { status: 400, body: { error: "plannedDurationSeconds must be an integer from 60 to 10800.", code: "VALIDATION_ERROR" } };
     }
-    const result = await service.start({ id, plannedDurationSeconds });
+    if ((subjectId !== null && !isUuid(subjectId)) || (taskId !== null && !isUuid(taskId))) {
+      return { status: 400, body: { error: "subjectId and taskId must be UUIDs when supplied.", code: "VALIDATION_ERROR" } };
+    }
+    if (taskId && !subjectId) {
+      return { status: 400, body: { error: "subjectId is required when taskId is supplied.", code: "VALIDATION_ERROR" } };
+    }
+    const result = await service.start({ id, plannedDurationSeconds, subjectId, taskId });
     return { status: result.replayed ? 200 : 201, body: result };
   }));
 
