@@ -25,21 +25,59 @@ enum TaskPriority {
   HIGH
 }
 
+model User {
+  id              String    @id @default(uuid()) @db.Uuid
+  email           String    @unique @db.VarChar(320)
+  passwordHash    String    @db.Text
+  emailVerifiedAt DateTime? @db.Timestamptz(3)
+  disabledAt      DateTime? @db.Timestamptz(3)
+  createdAt       DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt       DateTime  @updatedAt @db.Timestamptz(3)
+
+  authSessions  AuthSession[]
+  subjects      Subject[]      @relation("SubjectOwner")
+  tasks         Task[]         @relation("TaskOwner")
+  studySessions StudySession[] @relation("StudySessionOwner")
+}
+
+model AuthSession {
+  id                String    @id @default(uuid()) @db.Uuid
+  tokenHash         String    @unique @db.Char(64)
+  userId            String    @db.Uuid
+  createdAt         DateTime  @default(now()) @db.Timestamptz(3)
+  lastSeenAt        DateTime  @default(now()) @db.Timestamptz(3)
+  idleExpiresAt     DateTime  @db.Timestamptz(3)
+  absoluteExpiresAt DateTime  @db.Timestamptz(3)
+  revokedAt         DateTime? @db.Timestamptz(3)
+  user              User      @relation(fields: [userId], references: [id], onDelete: Cascade, onUpdate: Restrict)
+
+  @@index([userId, revokedAt])
+  @@index([idleExpiresAt])
+  @@index([absoluteExpiresAt])
+}
+
 model Subject {
   id        String   @id @default(uuid()) @db.Uuid
+  userId    String?  @db.Uuid
   name      String
   createdAt DateTime @default(now()) @db.Timestamptz(3)
   updatedAt DateTime @updatedAt @db.Timestamptz(3)
 
-  tasks         Task[]
-  studySessions StudySession[]
+  user          User?          @relation("SubjectOwner", fields: [userId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  tasks         Task[]         @relation("TaskSubject")
+  ownedTasks    Task[]         @relation("TaskSubjectOwner")
+  studySessions StudySession[] @relation("StudySessionSubject")
+  ownedSessions StudySession[] @relation("StudySessionSubjectOwner")
 
+  @@unique([id, userId])
+  @@index([userId, name, id])
   @@index([name])
 }
 
 model Task {
   id          String       @id @default(uuid()) @db.Uuid
   subjectId   String       @db.Uuid
+  userId      String?      @db.Uuid
   title       String
   description String?
   priority    TaskPriority @default(MEDIUM)
@@ -49,11 +87,18 @@ model Task {
   createdAt   DateTime     @default(now()) @db.Timestamptz(3)
   updatedAt   DateTime     @updatedAt @db.Timestamptz(3)
 
-  subject       Subject        @relation(fields: [subjectId], references: [id], onDelete: Restrict)
-  studySessions StudySession[]
+  subject       Subject        @relation("TaskSubject", fields: [subjectId], references: [id], onDelete: Restrict)
+  subjectOwner  Subject?       @relation("TaskSubjectOwner", fields: [subjectId, userId], references: [id, userId], onDelete: NoAction, onUpdate: Restrict)
+  user          User?          @relation("TaskOwner", fields: [userId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  studySessions StudySession[] @relation("StudySessionTask")
+  ownedSessions StudySession[] @relation("StudySessionTaskOwner")
 
   // The composite key lets a study session reference a task and its subject together.
   @@unique([id, subjectId])
+  @@unique([id, subjectId, userId])
+  @@index([subjectId, userId])
+  @@index([userId, subjectId, status, dueDate, id])
+  @@index([userId, status, dueDate, id])
   @@index([subjectId, status, dueDate, id])
   @@index([status, dueDate, id])
 }
@@ -70,6 +115,7 @@ model StudySession {
   completedOn                         DateTime?          @db.Date
   version                             Int                @default(0)
   checkpointSequence                  Int                @default(0)
+  userId                              String?            @db.Uuid
   subjectId                           String?            @db.Uuid
   taskId                              String?            @db.Uuid
   taskSubjectId                       String?            @db.Uuid
@@ -78,10 +124,19 @@ model StudySession {
   createdAt                           DateTime           @default(now()) @db.Timestamptz(3)
   updatedAt                           DateTime           @updatedAt @db.Timestamptz(3)
 
-  checkpoints StudySessionCheckpoint[]
-  subject     Subject?                 @relation(fields: [subjectId], references: [id], onDelete: SetNull)
-  task        Task?                    @relation(fields: [taskId, taskSubjectId], references: [id, subjectId], onDelete: SetNull, onUpdate: Restrict)
+  checkpoints  StudySessionCheckpoint[]
+  user         User?                    @relation("StudySessionOwner", fields: [userId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  subject      Subject?                 @relation("StudySessionSubject", fields: [subjectId], references: [id], onDelete: SetNull)
+  subjectOwner Subject?                 @relation("StudySessionSubjectOwner", fields: [subjectId, userId], references: [id, userId], onDelete: NoAction, onUpdate: Restrict)
+  task         Task?                    @relation("StudySessionTask", fields: [taskId, taskSubjectId], references: [id, subjectId], onDelete: SetNull, onUpdate: Restrict)
+  taskOwner    Task?                    @relation("StudySessionTaskOwner", fields: [taskId, taskSubjectId, userId], references: [id, subjectId, userId], onDelete: NoAction, onUpdate: Restrict)
 
+  @@index([userId, status, startedAt])
+  @@index([userId, status, completedOn, endedAt, id])
+  @@index([subjectId, userId])
+  @@index([taskId, taskSubjectId, userId])
+  @@index([userId, subjectId, status, completedOn])
+  @@index([userId, taskId, status, completedOn])
   @@index([status, startedAt])
   @@index([status, completedOn])
   @@index([status, completedOn, endedAt, id])

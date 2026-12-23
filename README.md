@@ -2,9 +2,9 @@
 
 Grow Kind is a student-centred study and productivity project designed to help learners organise their study time, build consistent habits, and make steady progress towards their learning goals.
 
-The project currently begins with a simple study timer. Over time, Grow Kind is intended to grow into a broader **Personal Study OS** that brings useful study-planning and progress tools together in one place.
+Grow Kind provides a study timer, authenticated personal study data, Subjects and Tasks, and personal session history and statistics. The longer-term direction is a broader **Personal Study OS** with additional study-planning and progress tools.
 
-> **Current status:** The repository currently contains the study timer application described below. Features in the product vision and roadmap are plans for future development, not claims about what is already implemented.
+> **Current status:** The repository contains the timer and personal-data features described below. Features in the product vision and roadmap that are not listed as current features remain future plans.
 
 ## Current features
 
@@ -14,7 +14,7 @@ The project currently begins with a simple study timer. Over time, Grow Kind is 
 - Plays a short sound when a timer phase ends.
 - Records individual study sessions in PostgreSQL, including pause, resume, recovery, completion and abandonment.
 - Lets learners create, view, edit and delete subjects and tasks, and associate a study session with a subject or task.
-- Shows completed-session statistics and history through the PostgreSQL APIs; these views require the prepared Phase 3.5 migration and legacy-baseline import before they are available in a deployment.
+- Shows personal completed-session statistics and history from PostgreSQL records owned by the authenticated learner. Personal statistics exclude the shared `LegacyStatisticsBaseline`; the relevant schema migrations, including the prepared Phase 5 ownership migration, have not been applied to a deployment.
 - Saves timer lengths and the sound preference in the browser.
 - Retains the legacy aggregate statistics API backed by a server-side JSON file until the separately authorized Phase 3.5 cutover.
 - Provides health, study-session, subject and task API endpoints through Express.
@@ -139,20 +139,14 @@ A successful response is:
 | Method | Endpoint | Purpose |
 |---|---|---|
 | `GET` | `/api/health` | Checks that the backend is available. |
-| `GET` | `/api/stats?date=YYYY-MM-DD` | Returns all-time and requested-day study-session counts. |
-| `POST` | `/api/sessions` | Increments the session counts when a study session finishes. |
+| `GET` | `/api/stats?date=YYYY-MM-DD` | Public shared compatibility totals; this is not a personal statistics view. |
+| `POST` | `/api/sessions` | Retired; returns `410 ENDPOINT_RETIRED`. |
 | `POST` | `/api/study-sessions` | Starts an individual session, optionally associated with a subject and task. |
-| `GET` | `/api/study-sessions/current` | Retrieves the deployment's unfinished session for recovery. |
+| `GET` | `/api/study-sessions/current` | Retrieves the authenticated learner's unfinished session for recovery. |
 | `GET` | `/api/study-sessions/history` | Lists completed individual study sessions. |
 | `GET`, `POST`, `PATCH`, `DELETE` | `/api/subjects` and `/api/tasks` | Manages subjects and tasks; see [API.md](API.md) for all routes and filters. |
 
-The `POST /api/sessions` endpoint expects a JSON request body in this format:
-
-```json
-{
-  "date": "YYYY-MM-DD"
-}
-```
+Subjects, Tasks, study-session lifecycle, personal statistics, and history endpoints require an authenticated session and are scoped to that user's records. Ownerless legacy records are excluded. Unsafe requests also require the configured Origin and session-bound CSRF token. The legacy `/api/stats` read remains public and shared, separate from personal statistics. Personal statistics exclude the shared `LegacyStatisticsBaseline`. See [API.md](API.md) for authentication and request details. The Phase 5 ownership migration is prepared but unapplied. Before a deployment enables owned writes, it must stop and verify that no pre-ownership application instance remains reachable; rollback to an old unscoped release is prohibited while owned records exist. See [ARCHITECTURE.md](ARCHITECTURE.md) for the deployment gate.
 
 ## Development workflow
 

@@ -34,11 +34,12 @@ function signCursorPayload(encodedPayload, secret) {
   return createHmac("sha256", secret).update(encodedPayload).digest("base64url");
 }
 
-function encodeCursor(session, filters, secret) {
+function encodeCursor(session, filters, userId, secret) {
   const payload = Buffer.from(JSON.stringify({
     version: CURSOR_VERSION,
     from: filters.from ?? null,
     to: filters.to ?? null,
+    userId,
     completedOn: isoDate(session.completedOn),
     endedAt: session.endedAt.toISOString(),
     id: session.id
@@ -46,7 +47,7 @@ function encodeCursor(session, filters, secret) {
   return `${payload}.${signCursorPayload(payload, secret)}`;
 }
 
-function decodeCursor(value, filters, secret) {
+function decodeCursor(value, filters, userId, secret) {
   if (typeof value !== "string" || value.length > 512) return null;
   try {
     const parts = value.split(".");
@@ -60,12 +61,13 @@ function decodeCursor(value, filters, secret) {
     const payloadBytes = Buffer.from(parts[0], "base64url");
     if (payloadBytes.toString("base64url") !== parts[0]) return null;
     const cursor = JSON.parse(payloadBytes.toString("utf8"));
-    const expectedKeys = ["completedOn", "endedAt", "from", "id", "to", "version"];
+    const expectedKeys = ["completedOn", "endedAt", "from", "id", "to", "userId", "version"];
     if (!cursor || typeof cursor !== "object" || Array.isArray(cursor)
       || Object.keys(cursor).sort().join(",") !== expectedKeys.join(",")
       || cursor.version !== CURSOR_VERSION
       || (cursor.from ?? null) !== (filters.from ?? null)
       || (cursor.to ?? null) !== (filters.to ?? null)
+      || typeof userId !== "string" || cursor.userId !== userId
       || !isValidDate(cursor.completedOn) || typeof cursor.id !== "string"
       || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(cursor.id)
       || typeof cursor.endedAt !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(cursor.endedAt)
@@ -103,12 +105,17 @@ function createStatisticsService(prisma, { cursorSecret: configuredCursorSecret 
     return row;
   }
 
-  async function getStatistics({ from, to } = {}) {
+  async function getStatistics({ from, to, userId } = {}) {
     const where = { status: COMPLETED };
+    if (userId !== undefined) {
+      if (typeof userId !== "string" || userId.length === 0) throw new Error("A valid authenticated user ID is required.");
+      where.userId = userId;
+    }
     const dailyWhere = { ...where };
     if (from && to) dailyWhere.completedOn = { gte: dateValue(from), lte: dateValue(to) };
+    const legacyPromise = userId === undefined ? baseline() : Promise.resolve(null);
     const [legacy, aggregate, dailyRows, count] = await Promise.all([
-      baseline(),
+      legacyPromise,
       prisma.studySession.aggregate({
         where,
         _count: { _all: true },
@@ -118,15 +125,15 @@ function createStatisticsService(prisma, { cursorSecret: configuredCursorSecret 
         by: ["completedOn"], where: dailyWhere, _count: { _all: true },
         _sum: { actualDurationSeconds: true, activeDurationRemainderMilliseconds: true }
       }),
-      prisma.studySession.count({ where: { status: COMPLETED } })
+      prisma.studySession.count({ where })
     ]);
-    const legacyDaily = new Map(legacy.dailyCounts.map(row => [isoDate(row.date), row.sessions]));
+    const legacyDaily = new Map((legacy?.dailyCounts || []).map(row => [isoDate(row.date), row.sessions]));
     const postgresDaily = new Map(dailyRows.map(row => [isoDate(row.completedOn), {
       sessions: row._count._all,
       durationMilliseconds: (row._sum.actualDurationSeconds || 0) * 1000
         + (row._sum.activeDurationRemainderMilliseconds || 0)
     }]));
-    const totalSessions = legacy.totalSessions + count;
+    const totalSessions = (legacy?.totalSessions || 0) + count;
     const durationMilliseconds = (aggregate._sum.actualDurationSeconds || 0) * 1000
       + (aggregate._sum.activeDurationRemainderMilliseconds || 0);
     const daily = [];
@@ -141,16 +148,16 @@ function createStatisticsService(prisma, { cursorSecret: configuredCursorSecret 
         });
       }
     }
-    const dailySum = legacy.dailyCounts.reduce((sum, row) => sum + row.sessions, 0);
+    const dailySum = (legacy?.dailyCounts || []).reduce((sum, row) => sum + row.sessions, 0);
     return {
       totalSessions,
       todaySessions: from && from === to ? daily.find(row => row.date === to)?.completedSessions || 0 : undefined,
-      historicalBaseline: {
+      historicalBaseline: legacy ? {
         totalSessions: legacy.totalSessions,
         dailySessionsTotal: dailySum,
         discrepancy: legacy.totalSessions - dailySum,
         cutoverOn: legacy.cutoverOn ? isoDate(legacy.cutoverOn) : null
-      },
+      } : null,
       postgresCompletedSessions: count,
       actualStudyTimeMilliseconds: durationMilliseconds,
       actualStudyTimeSource: "completed_postgresql_sessions_only",
@@ -158,11 +165,12 @@ function createStatisticsService(prisma, { cursorSecret: configuredCursorSecret 
     };
   }
 
-  async function getHistory({ from, to, limit = 20, cursor }) {
-    const where = { status: COMPLETED };
+  async function getHistory({ from, to, limit = 20, cursor, userId }) {
+    if (typeof userId !== "string" || userId.length === 0) throw new Error("A valid authenticated user ID is required.");
+    const where = { status: COMPLETED, userId };
     if (from && to) where.completedOn = { gte: dateValue(from), lte: dateValue(to) };
     const filters = { from: from ?? null, to: to ?? null };
-    const decoded = cursor === undefined ? null : decodeCursor(cursor, filters, signingSecret);
+    const decoded = cursor === undefined ? null : decodeCursor(cursor, filters, userId, signingSecret);
     if (cursor !== undefined && !decoded) return { error: "cursor is malformed." };
     if (decoded) {
       where.OR = [
@@ -198,7 +206,7 @@ function createStatisticsService(prisma, { cursorSecret: configuredCursorSecret 
         subjectNameAtStart: session.subjectNameAtStart ?? null,
         taskTitleAtStart: session.taskTitleAtStart ?? null
       })),
-      nextCursor: hasMore ? encodeCursor(page[page.length - 1], filters, signingSecret) : null
+      nextCursor: hasMore ? encodeCursor(page[page.length - 1], filters, userId, signingSecret) : null
     };
   }
 

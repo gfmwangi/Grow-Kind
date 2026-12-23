@@ -6,6 +6,7 @@ const path = require("node:path");
 const { randomUUID } = require("node:crypto");
 const { after, afterEach, before, test } = require("node:test");
 const { validateIntegrationDatabaseUrl } = require("../test-support/postgres-test-database");
+const { createTestAuthService, DEFAULT_TOKEN, DEFAULT_CSRF, TEST_ORIGIN } = require("../test-support/auth-fixture");
 
 // Validate the process environment before importing the client module, which loads dotenv.
 const databaseTarget = validateIntegrationDatabaseUrl(process.env.DATABASE_URL);
@@ -16,6 +17,8 @@ const { createApp } = require("../server");
 const prisma = createPrismaClient({ connectionString: databaseTarget.connectionString });
 const service = createStudySessionService(prisma);
 const createdSessionIds = new Set();
+const userIds = [randomUUID(), randomUUID()];
+const ownerId = userIds[0];
 const COMPLETION_DATE = "2026-12-18";
 let server;
 let baseUrl;
@@ -26,9 +29,19 @@ before(async () => {
   if (existingActiveSessions > 0) {
     throw new Error("The test database must have no existing IN_PROGRESS study session before integration tests run.");
   }
+  for (const [index, id] of userIds.entries()) {
+    await prisma.user.create({ data: { id, email: `phase5-${id}@integration.test`, passwordHash: `test-hash-${index}` } });
+  }
 
   server = createApp({
     prisma,
+    auth: createTestAuthService([{
+      token: DEFAULT_TOKEN,
+      csrfToken: DEFAULT_CSRF,
+      sessionId: randomUUID(),
+      user: { id: ownerId, email: "phase5-owner@integration.test" }
+    }]),
+    publicOrigin: TEST_ORIGIN,
     dataFile: path.join(os.tmpdir(), `grow-kind-integration-${process.pid}-unused.json`)
   }).listen(0, "127.0.0.1");
   await new Promise((resolve, reject) => {
@@ -48,13 +61,14 @@ afterEach(async () => {
 
 after(async () => {
   if (server) await new Promise(resolve => server.close(resolve));
+  await prisma.user.deleteMany({ where: { id: { in: userIds } } });
   await prisma.$disconnect();
 });
 
 async function createSession(plannedDurationSeconds = 60) {
   const id = randomUUID();
   createdSessionIds.add(id);
-  return { id, result: await service.start({ id, plannedDurationSeconds }) };
+  return { id, result: await service.start({ userId: ownerId, id, plannedDurationSeconds }) };
 }
 
 async function setActiveSegmentAge(id, milliseconds) {
@@ -69,7 +83,12 @@ async function setActiveSegmentAge(id, milliseconds) {
 async function post(pathname, body) {
   const response = await fetch(`${baseUrl}${pathname}`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      Cookie: `growkind_session=${DEFAULT_TOKEN}`,
+      Origin: TEST_ORIGIN,
+      "X-CSRF-Token": DEFAULT_CSRF
+    },
     body: JSON.stringify(body)
   });
   return { response, body: await response.json() };
@@ -88,7 +107,9 @@ test("HTTP start creates a persisted session that current-session retrieval retu
   assert.equal(started.body.session.id, id);
   assert.equal(started.body.session.status, "IN_PROGRESS");
 
-  const currentResponse = await fetch(`${baseUrl}/api/study-sessions/current`);
+  const currentResponse = await fetch(`${baseUrl}/api/study-sessions/current`, {
+    headers: { Cookie: `growkind_session=${DEFAULT_TOKEN}` }
+  });
   const current = await currentResponse.json();
   const persisted = await prisma.studySession.findUnique({ where: { id } });
   assert.equal(currentResponse.status, 200);
@@ -102,20 +123,20 @@ test("a second unfinished session is rejected by the active-session constraint",
   const secondId = randomUUID();
   createdSessionIds.add(secondId);
 
-  await assertServiceError(service.start({ id: secondId, plannedDurationSeconds: 60 }), "ACTIVE_SESSION_EXISTS");
-  assert.equal(await prisma.studySession.count({ where: { status: "IN_PROGRESS" } }), 1);
+  await assertServiceError(service.start({ userId: ownerId, id: secondId, plannedDurationSeconds: 60 }), "ACTIVE_SESSION_EXISTS");
+  assert.equal(await prisma.studySession.count({ where: { userId: ownerId, status: "IN_PROGRESS" } }), 1);
 });
 
 test("pause and resume update the same persisted session", async () => {
   const { id } = await createSession();
   await setActiveSegmentAge(id, 2000);
 
-  const paused = await service.pause({ id, expectedVersion: 0 });
+  const paused = await service.pause({ id, userId: ownerId, expectedVersion: 0 });
   assert.equal(paused.session.status, "IN_PROGRESS");
   assert.equal(paused.session.activeSegmentStartedAt, null);
   assert.ok(paused.session.actualDurationMilliseconds >= 2000);
 
-  const resumed = await service.resume({ id, expectedVersion: 1 });
+  const resumed = await service.resume({ id, userId: ownerId, expectedVersion: 1 });
   const persisted = await prisma.studySession.findUnique({ where: { id } });
   assert.equal(resumed.session.id, id);
   assert.equal(resumed.session.version, 2);
@@ -128,7 +149,7 @@ test("recovery discards the uncheckpointed interval from before the browser clos
   const { id } = await createSession();
   await setActiveSegmentAge(id, 24 * 60 * 60 * 1000);
 
-  const recovered = await service.resume({ id, expectedVersion: 0, recover: true });
+  const recovered = await service.resume({ id, userId: ownerId, expectedVersion: 0, recover: true });
   const persisted = await prisma.studySession.findUnique({ where: { id } });
   assert.equal(recovered.session.actualDurationMilliseconds, 0);
   assert.equal(persisted.actualDurationSeconds, 0);
@@ -141,7 +162,7 @@ test("checkpoint receipt and duration persist, and retrying the operation is ide
   const { id } = await createSession();
   await setActiveSegmentAge(id, 1500);
   const operationId = randomUUID();
-  const request = { id, operationId, expectedSequence: 1, expectedVersion: 0 };
+  const request = { id, userId: ownerId, operationId, expectedSequence: 1, expectedVersion: 0 };
 
   const first = await service.checkpoint(request);
   const durationAfterFirst = first.session.actualDurationMilliseconds;
@@ -165,10 +186,10 @@ test("checkpoint receipt and duration persist, and retrying the operation is ide
 test("stale checkpoint sequence and version values are rejected without writes", async () => {
   const { id } = await createSession();
   await assertServiceError(service.checkpoint({
-    id, operationId: randomUUID(), expectedSequence: 2, expectedVersion: 0
+    id, userId: ownerId, operationId: randomUUID(), expectedSequence: 2, expectedVersion: 0
   }), "VERSION_CONFLICT");
   await assertServiceError(service.checkpoint({
-    id, operationId: randomUUID(), expectedSequence: 1, expectedVersion: 9
+    id, userId: ownerId, operationId: randomUUID(), expectedSequence: 1, expectedVersion: 9
   }), "VERSION_CONFLICT");
 
   const persisted = await prisma.studySession.findUnique({ where: { id } });
@@ -181,8 +202,8 @@ test("concurrent checkpoint updates accept one write and reject the conflicting 
   const { id } = await createSession();
   await setActiveSegmentAge(id, 5000);
   const attempts = await Promise.allSettled([
-    service.checkpoint({ id, operationId: randomUUID(), expectedSequence: 1, expectedVersion: 0 }),
-    service.checkpoint({ id, operationId: randomUUID(), expectedSequence: 1, expectedVersion: 0 })
+    service.checkpoint({ id, userId: ownerId, operationId: randomUUID(), expectedSequence: 1, expectedVersion: 0 }),
+    service.checkpoint({ id, userId: ownerId, operationId: randomUUID(), expectedSequence: 1, expectedVersion: 0 })
   ]);
 
   assert.equal(attempts.filter(item => item.status === "fulfilled").length, 1);
@@ -204,7 +225,7 @@ test("premature completion preserves an in-progress session and confirmed durati
   await setActiveSegmentAge(id, 0);
 
   await assert.rejects(
-    service.complete({ id, expectedVersion: 0, completedOn: COMPLETION_DATE }),
+    service.complete({ id, userId: ownerId, expectedVersion: 0, completedOn: COMPLETION_DATE }),
     error => error.status === 409 && error.code === "DURATION_NOT_MET"
       && error.details.session.status === "IN_PROGRESS"
   );
@@ -218,7 +239,7 @@ test("eligible completion persists its terminal state and completion date", asyn
   const { id } = await createSession();
   await setActiveSegmentAge(id, 60500);
 
-  const result = await service.complete({ id, expectedVersion: 0, completedOn: COMPLETION_DATE });
+  const result = await service.complete({ id, userId: ownerId, expectedVersion: 0, completedOn: COMPLETION_DATE });
   const persisted = await prisma.studySession.findUnique({ where: { id } });
   assert.equal(result.session.status, "COMPLETED");
   assert.equal(persisted.status, "COMPLETED");
@@ -232,7 +253,7 @@ test("abandonment persists a terminal state and retains accrued active time", as
   const { id } = await createSession();
   await setActiveSegmentAge(id, 2500);
 
-  const result = await service.abandon({ id, expectedVersion: 0 });
+  const result = await service.abandon({ id, userId: ownerId, expectedVersion: 0 });
   const persisted = await prisma.studySession.findUnique({ where: { id } });
   assert.equal(result.session.status, "ABANDONED");
   assert.equal(persisted.status, "ABANDONED");
@@ -257,7 +278,7 @@ test("checkpoint transaction rollback keeps session state consistent with existi
   });
 
   await assertServiceError(service.checkpoint({
-    id, operationId: attemptedOperationId, expectedSequence: 1, expectedVersion: 0
+    id, userId: ownerId, operationId: attemptedOperationId, expectedSequence: 1, expectedVersion: 0
   }), "CHECKPOINT_CONFLICT");
 
   const persisted = await prisma.studySession.findUnique({ where: { id } });

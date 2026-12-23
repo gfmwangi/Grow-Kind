@@ -5,6 +5,7 @@ import SettingsCard from "./components/SettingsCard.jsx";
 import StatsCard from "./components/StatsCard.jsx";
 import SessionHistoryCard from "./components/SessionHistoryCard.jsx";
 import TimerCard from "./components/TimerCard.jsx";
+import AuthCard from "./components/AuthCard.jsx";
 import useStudySession from "./use-study-session.js";
 
 const SETTINGS_KEY = "studyTimerSettings";
@@ -37,6 +38,9 @@ function getLocalDateKey() {
 }
 
 export default function App() {
+  const [auth, setAuth] = useState({ status: "loading", user: null });
+  const [bootstrapAttempt, setBootstrapAttempt] = useState(0);
+  const [logoutBusy, setLogoutBusy] = useState(false);
   const [settings, setSettings] = useState(loadSettings);
   const [studyDraft, setStudyDraft] = useState(settings.studyMinutes);
   const [breakDraft, setBreakDraft] = useState(settings.breakMinutes);
@@ -45,7 +49,7 @@ export default function App() {
   const [stats, setStats] = useState({ totalSessions: 0, todaySessions: 0 });
   const [statsMessage, setStatsMessage] = useState("Loading totals...");
   const [timerNote, setTimerNote] = useState(() => getStudyBreakMessage(loadSettings().breakMinutes));
-  const studySession = useStudySession();
+  const studySession = useStudySession(auth.status === "authenticated");
   const [subjects, setSubjects] = useState([]);
   const [selectedSubjectId, setSelectedSubjectId] = useState("");
   const [tasks, setTasks] = useState([]);
@@ -63,6 +67,26 @@ export default function App() {
   const actionPending = useRef(false);
   const initializedSessionId = useRef(null);
 
+  useEffect(() => {
+    let mounted = true;
+    setAuth({ status: "loading", user: null });
+    window.GrowKindSessionApi.getAuthenticationSession()
+      .then(result => {
+        if (!mounted) return;
+        setAuth(result.authenticated
+          ? { status: "authenticated", user: result.user }
+          : { status: "unauthenticated", user: null });
+      })
+      .catch(() => { if (mounted) setAuth({ status: "error", user: null }); });
+    return () => { mounted = false; };
+  }, [bootstrapAttempt]);
+
+  useEffect(() => {
+    const expired = () => setAuth({ status: "unauthenticated", user: null });
+    window.addEventListener("growkind:auth-expired", expired);
+    return () => window.removeEventListener("growkind:auth-expired", expired);
+  }, []);
+
   const loadProgress = useCallback(async () => {
     try {
       const today = getLocalDateKey();
@@ -70,22 +94,20 @@ export default function App() {
         from: today, to: today
       });
       setStats(loadedStats);
-      const discrepancy = loadedStats.historicalBaseline?.discrepancy || 0;
-      setStatsMessage(discrepancy
-        ? `Counts combine preserved historical totals and PostgreSQL sessions. Actual study time is tracked from the PostgreSQL cutover; legacy durations are unavailable. The historical count discrepancy is ${discrepancy}.`
-        : "Counts combine preserved historical totals and PostgreSQL sessions. Actual study time is tracked from the PostgreSQL cutover; legacy durations are unavailable.");
+      setStatsMessage("Personal totals include completed study sessions linked to your account. Shared legacy aggregate totals are excluded; study time uses recorded PostgreSQL session durations.");
     } catch {
       setStatsMessage("Could not load progress. Check that the statistics service is available.");
     }
   }, []);
 
   useEffect(() => {
+    if (auth.status !== "authenticated") return undefined;
     let mounted = true;
     window.GrowKindSessionApi.getSubjects()
       .then(result => { if (mounted) setSubjects(result.items); })
       .catch(() => { if (mounted) setAssociationMessage("Subjects are unavailable. You can still study without an association."); });
     return () => { mounted = false; };
-  }, []);
+  }, [auth.status]);
 
   useEffect(() => {
     if (!studySession.recoveryRequired || !studySession.session) return;
@@ -216,7 +238,21 @@ export default function App() {
     }
   };
 
-  useEffect(() => { void loadProgress(); }, [loadProgress]);
+  useEffect(() => { if (auth.status === "authenticated") void loadProgress(); }, [auth.status, loadProgress]);
+
+  async function handleLogout() {
+    if (logoutBusy) return;
+    setLogoutBusy(true);
+    try {
+      await window.GrowKindSessionApi.logout();
+    } catch {
+      // Clear client state even when the server cannot confirm revocation.
+    } finally {
+      initializedSessionId.current = null;
+      setAuth({ status: "unauthenticated", user: null });
+      setLogoutBusy(false);
+    }
+  }
 
   async function toggleTimer() {
     if (!studySession.ready || studySession.busy || actionPending.current || completionPending) return;
@@ -354,6 +390,17 @@ export default function App() {
     notifyPhaseComplete(currentTimer.completion);
   }
 
+  if (auth.status !== "authenticated") {
+    if (auth.status === "loading") {
+      return <main className="auth-shell"><p role="status">Checking your sign-in session...</p></main>;
+    }
+    return <AuthCard
+      bootstrapError={auth.status === "error"}
+      onRetry={() => setBootstrapAttempt(value => value + 1)}
+      onAuthenticated={user => setAuth({ status: "authenticated", user })}
+    />;
+  }
+
   const completion = timer.completion;
   const serverCompleted = studySession.session?.status === "COMPLETED";
   const visibleTimer = completionPending ? { ...timer, completion: null } : timer;
@@ -370,6 +417,12 @@ export default function App() {
         <a className="brand" href="/" aria-label="Study Timer home">
           <span className="brand-name">Study Timer</span>
         </a>
+        <div className="account-controls">
+          <span className="account-email">{auth.user?.email}</span>
+          <button className="button button-secondary logout-button" type="button" onClick={handleLogout} disabled={logoutBusy}>
+            {logoutBusy ? "Signing out..." : "Sign out"}
+          </button>
+        </div>
       </header>
 
       <main>

@@ -7,26 +7,34 @@ const path = require("node:path");
 const { test } = require("node:test");
 const { createApp } = require("../server");
 const { createMemoryPrisma } = require("../test-support/memory-prisma");
+const { authHeaders, createTestAuthService } = require("../test-support/auth-fixture");
 
+const USER_A_ID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+const USER_B_ID = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
 const SUBJECT_A = "11111111-1111-4111-8111-111111111111";
 const SUBJECT_B = "22222222-2222-4222-8222-222222222222";
+const SUBJECT_LEGACY = "55555555-5555-4555-8555-555555555555";
 const TASK_ID = "33333333-3333-4333-8333-333333333333";
 const SESSION_ID = "44444444-4444-4444-8444-444444444444";
 
 async function withApi(run, prisma = createMemoryPrisma()) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "grow-kind-subject-task-test-"));
-  const server = createApp({ prisma, dataFile: path.join(directory, "stats.json") }).listen(0, "127.0.0.1");
+  const server = createApp({ prisma, auth: createTestAuthService(), dataFile: path.join(directory, "stats.json") }).listen(0, "127.0.0.1");
   await new Promise((resolve, reject) => {
     server.once("listening", resolve);
     server.once("error", reject);
   });
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
-  async function request(method, pathname, body) {
+  async function request(method, pathname, body, user = "A") {
+    const headers = authHeaders(method, body === undefined ? {} : { "Content-Type": "application/json" });
+    if (user === "B") {
+      headers.Cookie = `growkind_session=${"B".repeat(43)}`;
+      if (!["GET", "HEAD", "OPTIONS"].includes(method)) headers["X-CSRF-Token"] = "test-csrf-token-b";
+    }
     const response = await fetch(`${baseUrl}${pathname}`, {
       method,
-      ...(body === undefined ? {} : {
-        headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
-      })
+      headers,
+      ...(body === undefined ? {} : { body: JSON.stringify(body) })
     });
     const payload = await response.json();
     return { status: response.status, body: payload };
@@ -43,9 +51,28 @@ async function createSubject(request, name = "Biology") {
   return request("POST", "/api/subjects", { name });
 }
 
-async function addSubject(prisma, id = SUBJECT_A, name = "Biology") {
-  return prisma.subject.create({ data: { id, name } });
+async function addSubject(prisma, id = SUBJECT_A, name = "Biology", userId = USER_A_ID) {
+  return prisma.subject.create({ data: { id, name, userId } });
 }
+
+test("subjects are scoped to their owner and ownerless legacy subjects remain hidden", async () => {
+  const prisma = createMemoryPrisma();
+  await addSubject(prisma, SUBJECT_LEGACY, "Legacy subject", null);
+  await withApi(async ({ request }) => {
+    const created = await createSubject(request);
+    const subjectId = created.body.subject.id;
+    assert.equal(created.status, 201);
+    assert.equal(prisma.snapshot().subjects.find(subject => subject.id === subjectId).userId, USER_A_ID);
+    assert.equal((await request("GET", `/api/subjects/${subjectId}`)).status, 200);
+    assert.equal((await request("GET", "/api/subjects", undefined, "B")).body.items.length, 0);
+    assert.equal((await request("GET", `/api/subjects/${subjectId}`, undefined, "B")).status, 404);
+    assert.equal((await request("PATCH", `/api/subjects/${subjectId}`, { name: "Stolen" }, "B")).status, 404);
+    assert.equal((await request("DELETE", `/api/subjects/${subjectId}`, undefined, "B")).status, 404);
+    assert.equal((await request("GET", "/api/subjects")).body.items.some(subject => subject.id === SUBJECT_LEGACY), false);
+    assert.equal((await request("GET", `/api/subjects/${SUBJECT_LEGACY}`)).status, 404);
+    assert.equal((await request("GET", `/api/subjects/${subjectId}`)).body.subject.name, "Biology");
+  }, prisma);
+});
 
 async function addTask(request, subjectId = SUBJECT_A, body = { title: "Read chapter" }) {
   return request("POST", `/api/subjects/${subjectId}/tasks`, body);
@@ -92,6 +119,33 @@ test("task CRUD applies status, priority, and completion timestamp rules", async
     assert.equal((await request("DELETE", `/api/tasks/${taskId}`)).body.deleted, true);
     assert.equal((await request("GET", `/api/tasks/${taskId}`)).status, 404);
   });
+});
+
+test("tasks and nested task operations are scoped to the authenticated owner", async () => {
+  const prisma = createMemoryPrisma();
+  await addSubject(prisma, SUBJECT_LEGACY, "Legacy subject", null);
+  await prisma.task.create({ data: {
+    id: TASK_ID, subjectId: SUBJECT_LEGACY, userId: null, title: "Legacy task"
+  } });
+  await withApi(async ({ request }) => {
+    const subjectA = (await createSubject(request, "Owner A subject")).body.subject;
+    const subjectB = (await request("POST", "/api/subjects", { name: "Owner B subject" }, "B")).body.subject;
+    const taskA = (await addTask(request, subjectA.id, { title: "Owner A task" })).body.task;
+    assert.equal(taskA.subject.name, subjectA.name);
+    assert.equal(prisma.snapshot().tasks.find(task => task.id === taskA.id).userId, USER_A_ID);
+
+    assert.equal((await request("GET", `/api/tasks/${taskA.id}`, undefined, "B")).status, 404);
+    assert.equal((await request("PATCH", `/api/tasks/${taskA.id}`, { title: "Changed" }, "B")).status, 404);
+    assert.equal((await request("DELETE", `/api/tasks/${taskA.id}`, undefined, "B")).status, 404);
+    assert.equal((await request("GET", "/api/tasks", undefined, "B")).body.items.some(task => task.id === taskA.id), false);
+    assert.equal((await request("GET", "/api/tasks")).body.items.some(task => task.id === TASK_ID), false);
+    assert.equal((await request("GET", `/api/tasks/${TASK_ID}`)).status, 404);
+
+    assert.equal((await request("GET", `/api/subjects/${subjectA.id}/tasks`, undefined, "B")).status, 404);
+    assert.equal((await request("POST", `/api/subjects/${subjectA.id}/tasks`, { title: "Foreign child" }, "B")).status, 404);
+    assert.equal((await request("PATCH", `/api/tasks/${taskA.id}`, { subjectId: subjectB.id })).status, 404);
+    assert.equal((await request("GET", `/api/tasks/${taskA.id}`)).body.task.subjectId, subjectA.id);
+  }, prisma);
 });
 
 test("task validation rejects blank titles, invalid enums, malformed dates, and unknown fields", async () => {
@@ -200,6 +254,24 @@ test("task pagination is stable and signed cursors reject tampering and filter c
   });
 });
 
+test("task cursors are bound to the authenticated owner", async () => {
+  await withApi(async ({ request }) => {
+    const subjectId = (await createSubject(request)).body.subject.id;
+    await addTask(request, subjectId, { title: "A", dueDate: "2026-12-19" });
+    await addTask(request, subjectId, { title: "B", dueDate: "2026-12-20" });
+    await addTask(request, subjectId, { title: "C", dueDate: "2026-12-21" });
+    const first = await request("GET", `/api/tasks?subjectId=${subjectId}&limit=1`);
+    assert.ok(first.body.nextCursor);
+    const nextForOwner = await request("GET", `/api/tasks?subjectId=${subjectId}&limit=1&cursor=${encodeURIComponent(first.body.nextCursor)}`);
+    assert.equal(nextForOwner.status, 200);
+    const replayedByOtherUser = await request(
+      "GET", `/api/tasks?subjectId=${subjectId}&limit=1&cursor=${encodeURIComponent(first.body.nextCursor)}`, undefined, "B"
+    );
+    assert.equal(replayedByOtherUser.status, 400);
+    assert.equal(replayedByOtherUser.body.code, "VALIDATION_ERROR");
+  });
+});
+
 test("subject deletion is blocked while tasks exist", async () => {
   await withApi(async ({ request }) => {
     const subjectId = (await createSubject(request)).body.subject.id;
@@ -223,7 +295,8 @@ test("task reassignment is allowed before sessions link and blocked afterwards",
     await request("PATCH", `/api/tasks/${taskId}`, { subjectId: SUBJECT_A });
     await prisma.studySession.create({ data: {
       id: SESSION_ID, plannedDurationSeconds: 60, taskId, taskSubjectId: SUBJECT_A,
-      subjectId: SUBJECT_A, subjectNameAtStart: "Biology", taskTitleAtStart: "Read chapter"
+      subjectId: SUBJECT_A, userId: USER_A_ID,
+      subjectNameAtStart: "Biology", taskTitleAtStart: "Read chapter"
     } });
     const blocked = await request("PATCH", `/api/tasks/${taskId}`, { subjectId: SUBJECT_B });
     assert.equal(blocked.status, 409);
@@ -239,6 +312,7 @@ test("deleting a task preserves linked session subject and snapshots while clear
     await prisma.studySession.create({ data: {
       id: SESSION_ID, plannedDurationSeconds: 60, taskId: created.body.task.id,
       taskSubjectId: SUBJECT_A, subjectId: SUBJECT_A,
+      userId: USER_A_ID,
       subjectNameAtStart: "Biology", taskTitleAtStart: "Read chapter"
     } });
     const deleted = await request("DELETE", `/api/tasks/${created.body.task.id}`);

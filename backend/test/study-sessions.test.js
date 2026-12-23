@@ -8,12 +8,21 @@ const { after, before, test } = require("node:test");
 const { createApp } = require("../server");
 const { createStudySessionService } = require("../study-sessions/service");
 const { createMemoryPrisma } = require("../test-support/memory-prisma");
+const { authHeaders, createTestAuthService } = require("../test-support/auth-fixture");
 
+const USER_A_ID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+const USER_B_ID = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
 const SESSION_ID = "11111111-1111-4111-8111-111111111111";
 const OPERATION_ID = "22222222-2222-4222-8222-222222222222";
 const SUBJECT_ID = "33333333-3333-4333-8333-333333333333";
 const OTHER_SUBJECT_ID = "44444444-4444-4444-8444-444444444444";
+const LEGACY_SUBJECT_ID = "66666666-6666-4666-8666-666666666666";
 const TASK_ID = "55555555-5555-4555-8555-555555555555";
+const LEGACY_TASK_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const OTHER_USER_SESSION_ID = "77777777-7777-4777-8777-777777777777";
+const HTTP_OWNER_SESSION_ID = "88888888-8888-4888-8888-888888888888";
+const HTTP_OTHER_SESSION_ID = "99999999-9999-4999-8999-999999999998";
+const HTTP_SCOPE_SUBJECT_ID = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
 const COMPLETION_DATE = "2026-12-17";
 
 let prisma;
@@ -26,7 +35,8 @@ before(async () => {
   prisma = createMemoryPrisma();
   server = createApp({
     dataFile: path.join(temporaryDirectory, "legacy-sessions.json"),
-    prisma
+    prisma,
+    auth: createTestAuthService()
   }).listen(0, "127.0.0.1");
   await new Promise((resolve, reject) => {
     server.once("listening", resolve);
@@ -42,17 +52,34 @@ after(async () => {
 
 function freshFixture() {
   const database = createMemoryPrisma();
-  return { database, service: createStudySessionService(database) };
+  const rawService = createStudySessionService(database);
+  function forUser(userId) {
+    return {
+      start: input => rawService.start({ ...input, userId }),
+      getCurrent: () => rawService.getCurrent(userId),
+      pause: input => rawService.pause({ ...input, userId }),
+      resume: input => rawService.resume({ ...input, userId }),
+      checkpoint: input => rawService.checkpoint({ ...input, userId }),
+      complete: input => rawService.complete({ ...input, userId }),
+      abandon: input => rawService.abandon({ ...input, userId })
+    };
+  }
+  return { database, service: forUser(USER_A_ID), forUser };
 }
 
 function assertApiError(promise, status, code) {
   return assert.rejects(promise, error => error.status === status && error.code === code);
 }
 
-async function post(pathname, body) {
+async function post(pathname, body, user = "A") {
+  const headers = authHeaders("POST", { "Content-Type": "application/json" });
+  if (user === "B") {
+    headers.Cookie = `growkind_session=${"B".repeat(43)}`;
+    headers["X-CSRF-Token"] = "test-csrf-token-b";
+  }
   const response = await fetch(`${baseUrl}${pathname}`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers,
     body: JSON.stringify(body)
   });
   return { response, body: await response.json() };
@@ -82,7 +109,7 @@ test("session start supports no association, subject-only, and task associations
   assert.equal(plain.session.taskTitleAtStart, null);
 
   const subjectOnly = freshFixture();
-  await subjectOnly.database.subject.create({ data: { id: SUBJECT_ID, name: "Biology" } });
+  await subjectOnly.database.subject.create({ data: { id: SUBJECT_ID, name: "Biology", userId: USER_A_ID } });
   const subjectSession = await subjectOnly.service.start({
     id: SESSION_ID, plannedDurationSeconds: 60, subjectId: SUBJECT_ID
   });
@@ -93,8 +120,8 @@ test("session start supports no association, subject-only, and task associations
   assert.equal(subjectOnly.database.snapshot().sessions[0].subjectNameAtStart, "Biology");
 
   const associated = freshFixture();
-  await associated.database.subject.create({ data: { id: SUBJECT_ID, name: "Biology" } });
-  await associated.database.task.create({ data: { id: TASK_ID, subjectId: SUBJECT_ID, title: "Read chapter" } });
+  await associated.database.subject.create({ data: { id: SUBJECT_ID, name: "Biology", userId: USER_A_ID } });
+  await associated.database.task.create({ data: { id: TASK_ID, subjectId: SUBJECT_ID, title: "Read chapter", userId: USER_A_ID } });
   const taskSession = await associated.service.start({
     id: SESSION_ID, plannedDurationSeconds: 60, subjectId: SUBJECT_ID, taskId: TASK_ID
   });
@@ -117,9 +144,9 @@ test("session start supports no association, subject-only, and task associations
 
 test("session start validates association IDs, existence, and task ownership", async () => {
   const { database, service: isolated } = freshFixture();
-  await database.subject.create({ data: { id: SUBJECT_ID, name: "Biology" } });
-  await database.subject.create({ data: { id: OTHER_SUBJECT_ID, name: "Chemistry" } });
-  await database.task.create({ data: { id: TASK_ID, subjectId: SUBJECT_ID, title: "Read chapter" } });
+  await database.subject.create({ data: { id: SUBJECT_ID, name: "Biology", userId: USER_A_ID } });
+  await database.subject.create({ data: { id: OTHER_SUBJECT_ID, name: "Chemistry", userId: USER_A_ID } });
+  await database.task.create({ data: { id: TASK_ID, subjectId: SUBJECT_ID, title: "Read chapter", userId: USER_A_ID } });
 
   await assertApiError(isolated.start({ id: SESSION_ID, plannedDurationSeconds: 60, taskId: TASK_ID }), 400, "VALIDATION_ERROR");
   await assertApiError(isolated.start({ id: SESSION_ID, plannedDurationSeconds: 60, subjectId: "invalid" }), 400, "VALIDATION_ERROR");
@@ -132,9 +159,9 @@ test("session start validates association IDs, existence, and task ownership", a
 
 test("start idempotency requires the original subject and task association", async () => {
   const { database, service: isolated } = freshFixture();
-  await database.subject.create({ data: { id: SUBJECT_ID, name: "Biology" } });
-  await database.subject.create({ data: { id: OTHER_SUBJECT_ID, name: "Chemistry" } });
-  await database.task.create({ data: { id: TASK_ID, subjectId: SUBJECT_ID, title: "Read chapter" } });
+  await database.subject.create({ data: { id: SUBJECT_ID, name: "Biology", userId: USER_A_ID } });
+  await database.subject.create({ data: { id: OTHER_SUBJECT_ID, name: "Chemistry", userId: USER_A_ID } });
+  await database.task.create({ data: { id: TASK_ID, subjectId: SUBJECT_ID, title: "Read chapter", userId: USER_A_ID } });
   const original = await isolated.start({
     id: SESSION_ID, plannedDurationSeconds: 60, subjectId: SUBJECT_ID, taskId: TASK_ID
   });
@@ -153,6 +180,104 @@ test("start idempotency requires the original subject and task association", asy
   assert.equal(database.snapshot().sessions[0].taskId, TASK_ID);
 });
 
+test("sessions are created for the authenticated owner and reject foreign or ownerless associations", async () => {
+  const { database, service, forUser } = freshFixture();
+  await database.subject.create({ data: { id: SUBJECT_ID, name: "Biology", userId: USER_A_ID } });
+  await database.subject.create({ data: { id: OTHER_SUBJECT_ID, name: "Chemistry", userId: USER_B_ID } });
+  await database.subject.create({ data: { id: LEGACY_SUBJECT_ID, name: "Legacy", userId: null } });
+  await database.task.create({ data: { id: TASK_ID, subjectId: SUBJECT_ID, title: "A task", userId: USER_A_ID } });
+  await database.task.create({ data: { id: LEGACY_TASK_ID, subjectId: LEGACY_SUBJECT_ID, title: "Legacy task", userId: null } });
+
+  const owned = await service.start({ id: SESSION_ID, plannedDurationSeconds: 60, subjectId: SUBJECT_ID, taskId: TASK_ID });
+  assert.equal(database.snapshot().sessions[0].userId, USER_A_ID);
+  assert.equal(owned.session.subjectId, SUBJECT_ID);
+
+  await assertApiError(forUser(USER_B_ID).start({
+    id: OTHER_USER_SESSION_ID, plannedDurationSeconds: 60, subjectId: SUBJECT_ID
+  }), 404, "SUBJECT_NOT_FOUND");
+  await assertApiError(forUser(USER_B_ID).start({
+    id: OTHER_USER_SESSION_ID, plannedDurationSeconds: 60, subjectId: OTHER_SUBJECT_ID, taskId: TASK_ID
+  }), 404, "TASK_NOT_FOUND");
+  await assertApiError(freshFixture().service.start({
+    id: OTHER_USER_SESSION_ID, plannedDurationSeconds: 60, subjectId: LEGACY_SUBJECT_ID
+  }), 404, "SUBJECT_NOT_FOUND");
+  await assertApiError(forUser(USER_A_ID).start({
+    id: OTHER_USER_SESSION_ID, plannedDurationSeconds: 60, subjectId: SUBJECT_ID, taskId: LEGACY_TASK_ID
+  }), 404, "TASK_NOT_FOUND");
+});
+
+test("cross-owner start ID collisions do not replay or reveal another user's session", async () => {
+  const { database, service, forUser } = freshFixture();
+  await service.start({ id: SESSION_ID, plannedDurationSeconds: 60 });
+  await assertApiError(forUser(USER_B_ID).start({ id: SESSION_ID, plannedDurationSeconds: 60 }), 409, "IDEMPOTENCY_CONFLICT");
+  assert.equal(database.snapshot().sessions.length, 1);
+  assert.equal((await forUser(USER_B_ID).getCurrent()).session, null);
+  const userB = await forUser(USER_B_ID).start({ id: OTHER_USER_SESSION_ID, plannedDurationSeconds: 60 });
+  assert.equal(userB.session.id, OTHER_USER_SESSION_ID);
+  assert.equal(database.snapshot().sessions.find(session => session.id === OTHER_USER_SESSION_ID).userId, USER_B_ID);
+});
+
+test("current session and recovery are owner-scoped and omit ownerless legacy sessions", async () => {
+  const legacy = freshFixture();
+  await legacy.database.studySession.create({ data: {
+    id: SESSION_ID, plannedDurationSeconds: 60, userId: null
+  } });
+  assert.equal((await legacy.forUser(USER_A_ID).getCurrent()).session, null);
+  assert.equal((await legacy.forUser(USER_B_ID).getCurrent()).session, null);
+
+  const owned = freshFixture();
+  await owned.service.start({ id: SESSION_ID, plannedDurationSeconds: 60 });
+  const userB = owned.forUser(USER_B_ID);
+  assert.equal((await userB.getCurrent()).session, null);
+  await assertApiError(userB.resume({ id: SESSION_ID, expectedVersion: 0, recover: true }), 404, "SESSION_NOT_FOUND");
+  assert.equal((await owned.service.getCurrent()).session.id, SESSION_ID);
+  const recovered = await owned.service.resume({ id: SESSION_ID, expectedVersion: 0, recover: true });
+  assert.equal(recovered.session.version, 1);
+  assert.equal((await userB.getCurrent()).session, null);
+});
+
+test("foreign and missing session IDs return the same not-found response for lifecycle operations", async () => {
+  const { service, forUser } = freshFixture();
+  await service.start({ id: SESSION_ID, plannedDurationSeconds: 60 });
+  const userB = forUser(USER_B_ID);
+  const requests = [
+    id => userB.pause({ id, expectedVersion: 0 }),
+    id => userB.resume({ id, expectedVersion: 0 }),
+    id => userB.checkpoint({ id, operationId: OPERATION_ID, expectedSequence: 1, expectedVersion: 0 }),
+    id => userB.complete({ id, expectedVersion: 0, completedOn: COMPLETION_DATE }),
+    id => userB.abandon({ id, expectedVersion: 0 })
+  ];
+  for (const run of requests) {
+    let foreignError;
+    let missingError;
+    await assert.rejects(run(SESSION_ID), error => { foreignError = error; return error.status === 404; });
+    await assert.rejects(run(OTHER_USER_SESSION_ID), error => { missingError = error; return error.status === 404; });
+    assert.equal(foreignError.code, missingError.code);
+    assert.equal(foreignError.message, missingError.message);
+  }
+  assert.equal((await service.getCurrent()).session.version, 0);
+});
+
+test("checkpoint replay establishes session ownership before reading a global operation ID", async () => {
+  const { database, service, forUser } = freshFixture();
+  const userB = forUser(USER_B_ID);
+  await service.start({ id: SESSION_ID, plannedDurationSeconds: 60 });
+  const checkpointInput = { id: SESSION_ID, operationId: OPERATION_ID, expectedSequence: 1, expectedVersion: 0 };
+  const receipt = await service.checkpoint(checkpointInput);
+  const replay = await service.checkpoint(checkpointInput);
+  assert.equal(replay.replayed, true);
+  assert.equal(replay.checkpoint.operationId, receipt.checkpoint.operationId);
+
+  await assertApiError(userB.checkpoint(checkpointInput), 404, "SESSION_NOT_FOUND");
+  await userB.start({ id: OTHER_USER_SESSION_ID, plannedDurationSeconds: 60 });
+  await assertApiError(userB.checkpoint({
+    id: OTHER_USER_SESSION_ID, operationId: OPERATION_ID, expectedSequence: 1, expectedVersion: 0
+  }), 409, "IDEMPOTENCY_CONFLICT");
+  assert.equal(database.snapshot().checkpoints.length, 1);
+  assert.equal((await userB.getCurrent()).session.id, OTHER_USER_SESSION_ID);
+  assert.equal((await userB.getCurrent()).session.version, 0);
+});
+
 test("concurrent different start IDs cannot create two unfinished sessions", async () => {
   const { database, service: isolated } = freshFixture();
   const results = await Promise.allSettled([
@@ -166,8 +291,8 @@ test("concurrent different start IDs cannot create two unfinished sessions", asy
 
 test("completing an associated study session does not complete its task", async () => {
   const { database, service: isolated } = freshFixture();
-  await database.subject.create({ data: { id: SUBJECT_ID, name: "Biology" } });
-  await database.task.create({ data: { id: TASK_ID, subjectId: SUBJECT_ID, title: "Read chapter" } });
+  await database.subject.create({ data: { id: SUBJECT_ID, name: "Biology", userId: USER_A_ID } });
+  await database.task.create({ data: { id: TASK_ID, subjectId: SUBJECT_ID, title: "Read chapter", userId: USER_A_ID } });
   await isolated.start({
     id: SESSION_ID, plannedDurationSeconds: 60, subjectId: SUBJECT_ID, taskId: TASK_ID
   });
@@ -370,7 +495,7 @@ test("HTTP lifecycle routes validate input and preserve the legacy aggregate API
   assert.equal(invalidDate.response.status, 400);
   assert.equal(invalidDate.body.code, "VALIDATION_ERROR");
 
-  const currentResponse = await fetch(`${baseUrl}/api/study-sessions/current`);
+  const currentResponse = await fetch(`${baseUrl}/api/study-sessions/current`, { headers: authHeaders("GET") });
   assert.equal(currentResponse.status, 200);
   assert.equal((await currentResponse.json()).session.id, SESSION_ID);
 
@@ -402,8 +527,8 @@ test("HTTP lifecycle routes validate input and preserve the legacy aggregate API
   assert.equal(abandon.response.status, 200);
   assert.equal(abandon.body.session.status, "ABANDONED");
 
-  await prisma.subject.create({ data: { id: SUBJECT_ID, name: "Biology" } });
-  await prisma.task.create({ data: { id: TASK_ID, subjectId: SUBJECT_ID, title: "Read chapter" } });
+  await prisma.subject.create({ data: { id: SUBJECT_ID, name: "Biology", userId: USER_A_ID } });
+  await prisma.task.create({ data: { id: TASK_ID, subjectId: SUBJECT_ID, title: "Read chapter", userId: USER_A_ID } });
   const associatedStart = await post("/api/study-sessions", {
     id: "99999999-9999-4999-8999-999999999999", plannedDurationSeconds: 60,
     subjectId: SUBJECT_ID, taskId: TASK_ID,
@@ -416,6 +541,47 @@ test("HTTP lifecycle routes validate input and preserve the legacy aggregate API
     expectedVersion: 0
   });
   assert.equal(associatedAbandon.response.status, 200);
+});
+
+test("HTTP study-session routes use the authenticated user for ownership", async () => {
+  await prisma.subject.create({ data: { id: HTTP_SCOPE_SUBJECT_ID, name: "Private", userId: USER_A_ID } });
+  const ownerStart = await post("/api/study-sessions", {
+    id: HTTP_OWNER_SESSION_ID, plannedDurationSeconds: 60, userId: USER_B_ID
+  });
+  assert.equal(ownerStart.response.status, 201);
+  assert.equal(prisma.snapshot().sessions.find(session => session.id === HTTP_OWNER_SESSION_ID).userId, USER_A_ID);
+
+  const collidingStart = await post("/api/study-sessions", {
+    id: HTTP_OWNER_SESSION_ID, plannedDurationSeconds: 60
+  }, "B");
+  assert.equal(collidingStart.response.status, 409);
+  assert.equal(collidingStart.body.code, "IDEMPOTENCY_CONFLICT");
+  assert.equal(Object.hasOwn(collidingStart.body, "session"), false);
+
+  const otherCurrent = await fetch(`${baseUrl}/api/study-sessions/current`, {
+    headers: { Cookie: `growkind_session=${"B".repeat(43)}` }
+  });
+  assert.equal(otherCurrent.status, 200);
+  assert.equal((await otherCurrent.json()).session, null);
+
+  const foreignPause = await post(`/api/study-sessions/${HTTP_OWNER_SESSION_ID}/pause`, { expectedVersion: 0 }, "B");
+  assert.equal(foreignPause.response.status, 404);
+  assert.equal(foreignPause.body.code, "SESSION_NOT_FOUND");
+
+  const foreignAssociation = await post("/api/study-sessions", {
+    id: "abababab-abab-4bab-8bab-abababababab", plannedDurationSeconds: 60,
+    subjectId: HTTP_SCOPE_SUBJECT_ID
+  }, "B");
+  assert.equal(foreignAssociation.response.status, 404);
+  assert.equal(foreignAssociation.body.code, "SUBJECT_NOT_FOUND");
+
+  const otherStart = await post("/api/study-sessions", {
+    id: HTTP_OTHER_SESSION_ID, plannedDurationSeconds: 60
+  }, "B");
+  assert.equal(otherStart.response.status, 201);
+  assert.equal(otherStart.body.session.id, HTTP_OTHER_SESSION_ID);
+  assert.equal((await post(`/api/study-sessions/${HTTP_OWNER_SESSION_ID}/abandon`, { expectedVersion: 0 })).response.status, 200);
+  assert.equal((await post(`/api/study-sessions/${HTTP_OTHER_SESSION_ID}/abandon`, { expectedVersion: 0 }, "B")).response.status, 200);
 });
 
 test("HTTP reports failed database transactions without exposing internal details", async () => {

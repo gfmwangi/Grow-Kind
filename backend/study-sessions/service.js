@@ -68,6 +68,11 @@ function isPrismaCode(error, code) {
   return error && error.code === code;
 }
 
+function authenticatedOwnerId(userId) {
+  if (!isUuid(userId)) fail(401, "AUTHENTICATION_REQUIRED", "Authentication is required.");
+  return userId.toLowerCase();
+}
+
 function createStudySessionService(prisma) {
   async function transaction(callback) {
     try {
@@ -98,31 +103,33 @@ function createStudySessionService(prisma) {
     return rows[0].now;
   }
 
-  async function requiredSession(tx, id) {
-    const session = await tx.studySession.findUnique({ where: { id } });
+  async function requiredSession(tx, id, userId) {
+    userId = authenticatedOwnerId(userId);
+    const session = await tx.studySession.findFirst({ where: { id, userId } });
     if (!session) fail(404, "SESSION_NOT_FOUND", "Study session was not found.");
     return session;
   }
 
-  async function sessionAfterWriteConflict(id, error, predicate) {
+  async function sessionAfterWriteConflict(id, userId, error, predicate) {
     if (!(error instanceof StudySessionError)
       || !["CONCURRENT_UPDATE", "VERSION_CONFLICT"].includes(error.code)) return null;
-    const session = await prisma.studySession.findUnique({ where: { id } }).catch(() => null);
+    const session = await prisma.studySession.findFirst({ where: { id, userId } }).catch(() => null);
     return session && predicate(session) ? session : null;
   }
 
-  async function updateVersioned(tx, session, expectedVersion, data) {
+  async function updateVersioned(tx, session, userId, expectedVersion, data) {
     const updated = await tx.studySession.updateMany({
-      where: { id: session.id, status: ACTIVE, version: expectedVersion },
+      where: { id: session.id, userId, status: ACTIVE, version: expectedVersion },
       data: { ...data, version: { increment: 1 } }
     });
     if (updated.count !== 1) {
       fail(409, "VERSION_CONFLICT", "The session changed in another request. Reload it and retry.");
     }
-    return tx.studySession.findUnique({ where: { id: session.id } });
+    return tx.studySession.findFirst({ where: { id: session.id, userId } });
   }
 
-  async function start({ id, plannedDurationSeconds, subjectId = null, taskId = null }) {
+  async function start({ userId, id, plannedDurationSeconds, subjectId = null, taskId = null }) {
+    userId = authenticatedOwnerId(userId);
     if (!Number.isInteger(plannedDurationSeconds) || plannedDurationSeconds < 60 || plannedDurationSeconds > 10800) {
       fail(400, "VALIDATION_ERROR", "plannedDurationSeconds must be an integer from 60 to 10800.");
     }
@@ -135,7 +142,7 @@ function createStudySessionService(prisma) {
 
     try {
       return await transaction(async (tx) => {
-        const existing = await tx.studySession.findUnique({ where: { id } });
+        const existing = await tx.studySession.findFirst({ where: { id, userId } });
         if (existing) {
           if (existing.plannedDurationSeconds !== plannedDurationSeconds
             || (existing.subjectId ?? null) !== subjectId || (existing.taskId ?? null) !== taskId) {
@@ -147,11 +154,11 @@ function createStudySessionService(prisma) {
         let subject = null;
         let task = null;
         if (subjectId) {
-          subject = await tx.subject.findUnique({ where: { id: subjectId } });
+          subject = await tx.subject.findFirst({ where: { id: subjectId, userId } });
           if (!subject) fail(404, "SUBJECT_NOT_FOUND", "Subject was not found.");
         }
         if (taskId) {
-          task = await tx.task.findUnique({ where: { id: taskId } });
+          task = await tx.task.findFirst({ where: { id: taskId, userId } });
           if (!task) fail(404, "TASK_NOT_FOUND", "Task was not found.");
           if (task.subjectId !== subjectId) {
             fail(400, "VALIDATION_ERROR", "taskId must belong to the supplied subjectId.");
@@ -165,6 +172,7 @@ function createStudySessionService(prisma) {
             startedAt: now,
             activeSegmentStartedAt: now,
             plannedDurationSeconds,
+            userId,
             subjectId,
             taskId,
             taskSubjectId: taskId ? subjectId : null,
@@ -177,14 +185,16 @@ function createStudySessionService(prisma) {
     } catch (error) {
       if (error instanceof StudySessionError && error.code !== "CONCURRENT_UPDATE") throw error;
       if (isPrismaCode(error, "P2002") || (error instanceof StudySessionError && error.code === "CONCURRENT_UPDATE")) {
-        const existing = await prisma.studySession.findUnique({ where: { id } }).catch(() => null);
+        const existing = await prisma.studySession.findFirst({ where: { id, userId } }).catch(() => null);
         if (existing && existing.plannedDurationSeconds === plannedDurationSeconds
           && (existing.subjectId ?? null) === subjectId && (existing.taskId ?? null) === taskId) {
           return { session: toSessionDto(existing), replayed: true };
         }
         if (existing) fail(409, "IDEMPOTENCY_CONFLICT", "This session ID was already used with different session details.");
+        const active = await prisma.studySession.findFirst({ where: { userId, status: ACTIVE } }).catch(() => null);
+        if (active) fail(409, "ACTIVE_SESSION_EXISTS", "An unfinished study session already exists. Recover or abandon it before starting another.");
         if (error instanceof StudySessionError) throw error;
-        fail(409, "ACTIVE_SESSION_EXISTS", "An unfinished study session already exists. Recover or abandon it before starting another.");
+        fail(409, "IDEMPOTENCY_CONFLICT", "This session ID cannot be used for a new session.");
       }
       if (isPrismaCode(error, "P2003")) {
         fail(404, "ASSOCIATION_NOT_FOUND", "The selected subject or task no longer exists.");
@@ -193,26 +203,28 @@ function createStudySessionService(prisma) {
     }
   }
 
-  async function getCurrent() {
+  async function getCurrent(userId) {
+    userId = authenticatedOwnerId(userId);
     return databaseCall(async () => {
       const session = await prisma.studySession.findFirst({
-        where: { status: ACTIVE },
+        where: { userId, status: ACTIVE },
         orderBy: { startedAt: "asc" }
       });
       return { session: toSessionDto(session) };
     });
   }
 
-  async function pause({ id, expectedVersion }) {
+  async function pause({ id, userId, expectedVersion }) {
+    userId = authenticatedOwnerId(userId);
     try {
       return await databaseCall(() => transaction(async (tx) => {
-      const session = await requiredSession(tx, id);
+      const session = await requiredSession(tx, id, userId);
       if (session.status !== ACTIVE) fail(409, "INVALID_TRANSITION", "Only an unfinished session can be paused.");
       if (!session.activeSegmentStartedAt) return { session: toSessionDto(session), replayed: true };
       if (session.version !== expectedVersion) fail(409, "VERSION_CONFLICT", "The session changed in another request. Reload it and retry.");
       const now = await databaseNow(tx);
       const duration = accrue(session, now);
-      const updated = await updateVersioned(tx, session, expectedVersion, {
+      const updated = await updateVersioned(tx, session, userId, expectedVersion, {
         actualDurationSeconds: duration.actualDurationSeconds,
         activeDurationRemainderMilliseconds: duration.activeDurationRemainderMilliseconds,
         activeSegmentStartedAt: null,
@@ -221,24 +233,25 @@ function createStudySessionService(prisma) {
       return { session: toSessionDto(updated), replayed: false };
       }));
     } catch (error) {
-      const current = await sessionAfterWriteConflict(id, error,
+      const current = await sessionAfterWriteConflict(id, userId, error,
         session => session.status === ACTIVE && !session.activeSegmentStartedAt);
       if (current) return { session: toSessionDto(current), replayed: true };
       throw error;
     }
   }
 
-  async function resume({ id, expectedVersion, recover = false }) {
+  async function resume({ id, userId, expectedVersion, recover = false }) {
+    userId = authenticatedOwnerId(userId);
     try {
       return await databaseCall(() => transaction(async (tx) => {
-      const session = await requiredSession(tx, id);
+      const session = await requiredSession(tx, id, userId);
       if (session.status !== ACTIVE) fail(409, "INVALID_TRANSITION", "Only an unfinished session can be resumed.");
       if (session.version !== expectedVersion) fail(409, "VERSION_CONFLICT", "The session changed in another request. Reload it and retry.");
       if (session.activeSegmentStartedAt && !recover) {
         fail(409, "SESSION_ALREADY_RUNNING", "The session is already running. Set recover to true only when recovering after an interruption.");
       }
       const now = await databaseNow(tx);
-      const updated = await updateVersioned(tx, session, expectedVersion, {
+      const updated = await updateVersioned(tx, session, userId, expectedVersion, {
         // On recovery, discard the interval after the last acknowledged checkpoint.
         activeSegmentStartedAt: now,
         updatedAt: now
@@ -246,7 +259,7 @@ function createStudySessionService(prisma) {
       return { session: toSessionDto(updated), replayed: false };
       }));
     } catch (error) {
-      const current = await sessionAfterWriteConflict(id, error,
+      const current = await sessionAfterWriteConflict(id, userId, error,
         session => session.status === ACTIVE && Boolean(session.activeSegmentStartedAt)
           && session.version === expectedVersion + 1);
       if (current) return { session: toSessionDto(current), replayed: true };
@@ -254,17 +267,17 @@ function createStudySessionService(prisma) {
     }
   }
 
-  async function checkpoint({ id, operationId, expectedSequence, expectedVersion }) {
+  async function checkpoint({ id, userId, operationId, expectedSequence, expectedVersion }) {
+    userId = authenticatedOwnerId(userId);
     try {
       return await databaseCall(() => transaction(async (tx) => {
+      const session = await requiredSession(tx, id, userId);
       const prior = await tx.studySessionCheckpoint.findUnique({ where: { operationId } });
       if (prior) {
         if (prior.sessionId !== id) fail(409, "IDEMPOTENCY_CONFLICT", "This operation ID belongs to another session.");
-        const session = await requiredSession(tx, id);
         return { checkpoint: checkpointDto(prior), session: toSessionDto(session), replayed: true };
       }
 
-      const session = await requiredSession(tx, id);
       if (session.status !== ACTIVE || !session.activeSegmentStartedAt) {
         fail(409, "INVALID_TRANSITION", "Only a running study session can be checkpointed.");
       }
@@ -274,7 +287,7 @@ function createStudySessionService(prisma) {
 
       const now = await databaseNow(tx);
       const duration = accrue(session, now);
-      const updated = await updateVersioned(tx, session, expectedVersion, {
+      const updated = await updateVersioned(tx, session, userId, expectedVersion, {
         actualDurationSeconds: duration.actualDurationSeconds,
         activeDurationRemainderMilliseconds: duration.activeDurationRemainderMilliseconds,
         activeSegmentStartedAt: now,
@@ -297,6 +310,8 @@ function createStudySessionService(prisma) {
       const canBeLostResponseRetry = isPrismaCode(error, "P2002")
         || (error instanceof StudySessionError && error.code === "CONCURRENT_UPDATE");
       if (!canBeLostResponseRetry) throw error;
+      const session = await prisma.studySession.findFirst({ where: { id, userId } }).catch(() => null);
+      if (!session) fail(404, "SESSION_NOT_FOUND", "Study session was not found.");
       const receipt = await prisma.studySessionCheckpoint.findUnique({ where: { operationId } }).catch(() => null);
       if (!receipt) {
         if (isPrismaCode(error, "P2002")) {
@@ -307,13 +322,15 @@ function createStudySessionService(prisma) {
       if (receipt.sessionId !== id) {
         fail(409, "IDEMPOTENCY_CONFLICT", "This operation ID belongs to another session.");
       }
-      const session = await prisma.studySession.findUnique({ where: { id } });
-      if (!session) fail(404, "SESSION_NOT_FOUND", "Study session was not found.");
+      if (receipt.sessionId !== session.id) {
+        fail(409, "IDEMPOTENCY_CONFLICT", "This operation ID belongs to another session.");
+      }
       return { checkpoint: checkpointDto(receipt), session: toSessionDto(session), replayed: true };
     }
   }
 
-  async function complete({ id, expectedVersion, completedOn }) {
+  async function complete({ id, userId, expectedVersion, completedOn }) {
+    userId = authenticatedOwnerId(userId);
     if (!isValidCalendarDate(completedOn)) {
       fail(400, "VALIDATION_ERROR", "completedOn must be a real calendar date in YYYY-MM-DD format.");
     }
@@ -321,7 +338,7 @@ function createStudySessionService(prisma) {
     let result;
     try {
       result = await databaseCall(() => transaction(async (tx) => {
-      const session = await requiredSession(tx, id);
+      const session = await requiredSession(tx, id, userId);
       if (session.status === COMPLETED) return { session: toSessionDto(session), replayed: true };
       if (session.status !== ACTIVE) fail(409, "INVALID_TRANSITION", "An abandoned session cannot be completed.");
       if (!session.activeSegmentStartedAt) fail(409, "INVALID_TRANSITION", "A paused session must be resumed before completion.");
@@ -331,7 +348,7 @@ function createStudySessionService(prisma) {
       const totalMilliseconds = duration.actualDurationSeconds * 1000 + duration.activeDurationRemainderMilliseconds;
       const plannedMilliseconds = session.plannedDurationSeconds * 1000;
       if (totalMilliseconds < plannedMilliseconds) {
-        const updated = await updateVersioned(tx, session, expectedVersion, {
+        const updated = await updateVersioned(tx, session, userId, expectedVersion, {
           actualDurationSeconds: duration.actualDurationSeconds,
           activeDurationRemainderMilliseconds: duration.activeDurationRemainderMilliseconds,
           activeSegmentStartedAt: now,
@@ -342,7 +359,7 @@ function createStudySessionService(prisma) {
           details: { session: toSessionDto(updated), remainingMilliseconds: plannedMilliseconds - totalMilliseconds }
         };
       }
-      const updated = await updateVersioned(tx, session, expectedVersion, {
+      const updated = await updateVersioned(tx, session, userId, expectedVersion, {
         actualDurationSeconds: duration.actualDurationSeconds,
         activeDurationRemainderMilliseconds: duration.activeDurationRemainderMilliseconds,
         activeSegmentStartedAt: null,
@@ -354,7 +371,7 @@ function createStudySessionService(prisma) {
       return { session: toSessionDto(updated), replayed: false };
       }));
     } catch (error) {
-      const current = await sessionAfterWriteConflict(id, error, session => session.status === COMPLETED);
+      const current = await sessionAfterWriteConflict(id, userId, error, session => session.status === COMPLETED);
       if (current) return { session: toSessionDto(current), replayed: true };
       throw error;
     }
@@ -364,10 +381,11 @@ function createStudySessionService(prisma) {
     return result;
   }
 
-  async function abandon({ id, expectedVersion, discardUncheckpointed = false }) {
+  async function abandon({ id, userId, expectedVersion, discardUncheckpointed = false }) {
+    userId = authenticatedOwnerId(userId);
     try {
       return await databaseCall(() => transaction(async (tx) => {
-      const session = await requiredSession(tx, id);
+      const session = await requiredSession(tx, id, userId);
       if (session.status === ABANDONED) return { session: toSessionDto(session), replayed: true };
       if (session.status !== ACTIVE) fail(409, "INVALID_TRANSITION", "A completed session cannot be abandoned.");
       if (session.version !== expectedVersion) fail(409, "VERSION_CONFLICT", "The session changed in another request. Reload it and retry.");
@@ -375,7 +393,7 @@ function createStudySessionService(prisma) {
       const duration = discardUncheckpointed
         ? { actualDurationSeconds: session.actualDurationSeconds, activeDurationRemainderMilliseconds: session.activeDurationRemainderMilliseconds }
         : accrue(session, now);
-      const updated = await updateVersioned(tx, session, expectedVersion, {
+      const updated = await updateVersioned(tx, session, userId, expectedVersion, {
         actualDurationSeconds: duration.actualDurationSeconds,
         activeDurationRemainderMilliseconds: duration.activeDurationRemainderMilliseconds,
         activeSegmentStartedAt: null,
@@ -386,7 +404,7 @@ function createStudySessionService(prisma) {
       return { session: toSessionDto(updated), replayed: false };
       }));
     } catch (error) {
-      const current = await sessionAfterWriteConflict(id, error, session => session.status === ABANDONED);
+      const current = await sessionAfterWriteConflict(id, userId, error, session => session.status === ABANDONED);
       if (current) return { session: toSessionDto(current), replayed: true };
       throw error;
     }

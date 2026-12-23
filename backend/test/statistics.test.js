@@ -6,6 +6,8 @@ const { test } = require("node:test");
 const { createStatisticsService } = require("../statistics/service");
 
 const cursorSecret = "test-only-history-cursor-secret-with-32-bytes-minimum";
+const USER_A = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+const USER_B = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
 
 function signPayload(payload) {
   const encodedPayload = Buffer.from(JSON.stringify(payload)).toString("base64url");
@@ -20,13 +22,14 @@ function changeCursorPayload(cursor, update) {
 }
 
 const rows = [
-  { id: "00000000-0000-4000-8000-00000000000b", status: "COMPLETED", completedOn: new Date("2026-12-18T00:00:00Z"), endedAt: new Date("2026-12-18T11:00:00Z"), plannedDurationSeconds: 1500, actualDurationSeconds: 1500, activeDurationRemainderMilliseconds: 725, subjectId: "11111111-1111-4111-8111-111111111111", taskId: "22222222-2222-4222-8222-222222222222", taskSubjectId: "11111111-1111-4111-8111-111111111111", subjectNameAtStart: "Biology", taskTitleAtStart: "Read chapter" },
-  { id: "00000000-0000-4000-8000-00000000000a", status: "COMPLETED", completedOn: new Date("2026-12-18T00:00:00Z"), endedAt: new Date("2026-12-18T10:00:00Z"), plannedDurationSeconds: 1500, actualDurationSeconds: 1499, activeDurationRemainderMilliseconds: 999 },
-  { id: "00000000-0000-4000-8000-00000000000c", status: "ABANDONED", completedOn: new Date("2026-12-18T00:00:00Z"), endedAt: null, plannedDurationSeconds: 1500, actualDurationSeconds: 500, activeDurationRemainderMilliseconds: 0 }
+  { id: "00000000-0000-4000-8000-00000000000b", userId: USER_A, status: "COMPLETED", completedOn: new Date("2026-12-18T00:00:00Z"), endedAt: new Date("2026-12-18T11:00:00Z"), plannedDurationSeconds: 1500, actualDurationSeconds: 1500, activeDurationRemainderMilliseconds: 725, subjectId: "11111111-1111-4111-8111-111111111111", taskId: "22222222-2222-4222-8222-222222222222", taskSubjectId: "11111111-1111-4111-8111-111111111111", subjectNameAtStart: "Biology", taskTitleAtStart: "Read chapter" },
+  { id: "00000000-0000-4000-8000-00000000000a", userId: USER_A, status: "COMPLETED", completedOn: new Date("2026-12-18T00:00:00Z"), endedAt: new Date("2026-12-18T10:00:00Z"), plannedDurationSeconds: 1500, actualDurationSeconds: 1499, activeDurationRemainderMilliseconds: 999 },
+  { id: "00000000-0000-4000-8000-00000000000c", userId: USER_A, status: "ABANDONED", completedOn: new Date("2026-12-18T00:00:00Z"), endedAt: null, plannedDurationSeconds: 1500, actualDurationSeconds: 500, activeDurationRemainderMilliseconds: 0 }
 ];
 
 function matches(row, where = {}) {
   if (where.status && row.status !== where.status) return false;
+  if (where.userId !== undefined && row.userId !== where.userId) return false;
   const date = where.completedOn;
   if (date?.gte && row.completedOn < date.gte) return false;
   if (date?.lte && row.completedOn > date.lte) return false;
@@ -40,13 +43,13 @@ function matches(row, where = {}) {
   return true;
 }
 
-function fakePrisma(sessionRows = rows) {
+function fakePrisma(sessionRows = rows, baseline = { totalSessions: 10, cutoverOn: new Date("2026-12-01T00:00:00Z"), dailyCounts: [
+  { date: new Date("2026-12-18T00:00:00Z"), sessions: 7 },
+  { date: new Date("2026-12-17T00:00:00Z"), sessions: 1 }
+] }) {
   return {
     legacyStatisticsBaseline: {
-      findUnique: async () => ({ totalSessions: 10, cutoverOn: new Date("2026-12-01T00:00:00Z"), dailyCounts: [
-        { date: new Date("2026-12-18T00:00:00Z"), sessions: 7 },
-        { date: new Date("2026-12-17T00:00:00Z"), sessions: 1 }
-      ] })
+      findUnique: async () => typeof baseline === "function" ? baseline() : baseline
     },
     studySession: {
       aggregate: async ({ where }) => {
@@ -89,7 +92,7 @@ test("statistics add preserved historical counts and completed PostgreSQL sessio
 test("history includes only completed PostgreSQL sessions in deterministic newest-first order", async () => {
   const service = createStatisticsService(fakePrisma(), { cursorSecret });
   const filters = { from: "2026-12-18", to: "2026-12-18" };
-  const page = await service.getHistory({ ...filters, limit: 1 });
+  const page = await service.getHistory({ ...filters, limit: 1, userId: USER_A });
   assert.equal(page.items.length, 1);
   assert.ok(page.items[0].id.endsWith("b"));
   assert.equal(page.items[0].actualDurationMilliseconds, 1500725);
@@ -97,7 +100,7 @@ test("history includes only completed PostgreSQL sessions in deterministic newes
   assert.equal(page.items[0].taskTitleAtStart, "Read chapter");
   assert.equal(page.items[0].taskId, "22222222-2222-4222-8222-222222222222");
   assert.ok(page.nextCursor);
-  const secondPage = await service.getHistory({ ...filters, limit: 1, cursor: page.nextCursor });
+  const secondPage = await service.getHistory({ ...filters, limit: 1, cursor: page.nextCursor, userId: USER_A });
   assert.ok(secondPage.items[0].id.endsWith("a"));
   assert.equal(secondPage.nextCursor, null);
 });
@@ -105,7 +108,7 @@ test("history includes only completed PostgreSQL sessions in deterministic newes
 test("history rejects modified payloads, modified signatures, malformed cursors, and unsupported versions", async () => {
   const service = createStatisticsService(fakePrisma(), { cursorSecret });
   const filters = { from: "2026-12-18", to: "2026-12-18" };
-  const first = await service.getHistory({ ...filters, limit: 1 });
+  const first = await service.getHistory({ ...filters, limit: 1, userId: USER_A });
   const [payloadPart, signaturePart] = first.nextCursor.split(".");
   const modifiedPayload = `${Buffer.from(JSON.stringify({
     ...JSON.parse(Buffer.from(payloadPart, "base64url").toString("utf8")), id: "tampered"
@@ -117,21 +120,21 @@ test("history rejects modified payloads, modified signatures, malformed cursors,
   const unsupportedVersion = changeCursorPayload(first.nextCursor, payload => ({ ...payload, version: 2 }));
 
   for (const cursor of [modifiedPayload, modifiedSignature, nonCanonicalSignature, "not-a-cursor", unsupportedVersion]) {
-    assert.deepEqual(await service.getHistory({ ...filters, limit: 1, cursor }), { error: "cursor is malformed." });
+    assert.deepEqual(await service.getHistory({ ...filters, limit: 1, cursor, userId: USER_A }), { error: "cursor is malformed." });
   }
 });
 
 test("history cursor is bound to the exact date filters that created it", async () => {
   const service = createStatisticsService(fakePrisma(), { cursorSecret });
   const originalFilters = { from: "2026-12-18", to: "2026-12-18" };
-  const first = await service.getHistory({ ...originalFilters, limit: 1 });
+  const first = await service.getHistory({ ...originalFilters, limit: 1, userId: USER_A });
 
-  const exactRange = await service.getHistory({ ...originalFilters, limit: 1, cursor: first.nextCursor });
+  const exactRange = await service.getHistory({ ...originalFilters, limit: 1, cursor: first.nextCursor, userId: USER_A });
   assert.ok(exactRange.items[0].id.endsWith("a"));
-  assert.deepEqual(await service.getHistory({ from: "2026-12-17", to: "2026-12-18", limit: 1, cursor: first.nextCursor }), {
+  assert.deepEqual(await service.getHistory({ from: "2026-12-17", to: "2026-12-18", limit: 1, cursor: first.nextCursor, userId: USER_A }), {
     error: "cursor is malformed."
   });
-  assert.deepEqual(await service.getHistory({ limit: 1, cursor: first.nextCursor }), { error: "cursor is malformed." });
+  assert.deepEqual(await service.getHistory({ limit: 1, cursor: first.nextCursor, userId: USER_A }), { error: "cursor is malformed." });
 });
 
 test("history pagination uses ID as a stable tie-breaker when completion date and end time match", async () => {
@@ -143,9 +146,57 @@ test("history pagination uses ID as a stable tie-breaker when completion date an
   ];
   const service = createStatisticsService(fakePrisma(tiedRows), { cursorSecret });
   const filters = { from: "2026-12-18", to: "2026-12-18", limit: 1 };
-  const first = await service.getHistory(filters);
-  const second = await service.getHistory({ ...filters, cursor: first.nextCursor });
-  const third = await service.getHistory({ ...filters, cursor: second.nextCursor });
+  const first = await service.getHistory({ ...filters, userId: USER_A });
+  const second = await service.getHistory({ ...filters, cursor: first.nextCursor, userId: USER_A });
+  const third = await service.getHistory({ ...filters, cursor: second.nextCursor, userId: USER_A });
 
   assert.deepEqual([first.items[0].id.slice(-1), second.items[0].id.slice(-1), third.items[0].id.slice(-1)], ["b", "e", "a"]);
+});
+
+test("personal statistics include only the authenticated user's completed PostgreSQL sessions", async () => {
+  const userRows = [
+    ...rows,
+    { ...rows[1], id: "00000000-0000-4000-8000-00000000000d", userId: USER_B, actualDurationSeconds: 900 },
+    { ...rows[1], id: "00000000-0000-4000-8000-00000000000e", userId: null, actualDurationSeconds: 800 },
+    { ...rows[1], id: "00000000-0000-4000-8000-00000000000f", userId: USER_A, status: "IN_PROGRESS", actualDurationSeconds: 700 }
+  ];
+  const service = createStatisticsService(fakePrisma(userRows, () => {
+    throw new Error("Personal statistics must not read the shared legacy baseline.");
+  }));
+  const userA = await service.getStatistics({ from: "2026-12-18", to: "2026-12-18", userId: USER_A });
+  const userB = await service.getStatistics({ from: "2026-12-18", to: "2026-12-18", userId: USER_B });
+
+  assert.equal(userA.totalSessions, 2);
+  assert.equal(userA.postgresCompletedSessions, 2);
+  assert.equal(userA.actualStudyTimeMilliseconds, 3000724);
+  assert.equal(userA.historicalBaseline, null);
+  assert.deepEqual(userA.daily, [{ date: "2026-12-18", completedSessions: 2, actualStudyTimeMilliseconds: 3000724 }]);
+  assert.equal(userB.totalSessions, 1);
+  assert.equal(userB.postgresCompletedSessions, 1);
+  assert.equal(userB.actualStudyTimeMilliseconds, 900999);
+  assert.deepEqual(userB.daily, [{ date: "2026-12-18", completedSessions: 1, actualStudyTimeMilliseconds: 900999 }]);
+});
+
+test("personal history excludes other owners and ownerless sessions and binds cursors to the user", async () => {
+  const userRows = [
+    ...rows,
+    { ...rows[1], id: "00000000-0000-4000-8000-00000000000d", userId: USER_B, endedAt: new Date("2026-12-18T12:00:00Z") },
+    { ...rows[1], id: "00000000-0000-4000-8000-00000000000e", userId: null, endedAt: new Date("2026-12-18T13:00:00Z") }
+  ];
+  const service = createStatisticsService(fakePrisma(userRows), { cursorSecret });
+  const filters = { from: "2026-12-18", to: "2026-12-18", limit: 1 };
+  const first = await service.getHistory({ ...filters, userId: USER_A });
+  assert.ok(first.items[0].id.endsWith("b"));
+  assert.ok(first.nextCursor);
+
+  const second = await service.getHistory({ ...filters, cursor: first.nextCursor, userId: USER_A });
+  assert.ok(second.items[0].id.endsWith("a"));
+  assert.equal(second.nextCursor, null);
+  assert.deepEqual(await service.getHistory({ ...filters, cursor: first.nextCursor, userId: USER_B }), {
+    error: "cursor is malformed."
+  });
+
+  const userB = await service.getHistory({ ...filters, userId: USER_B });
+  assert.equal(userB.items.length, 1);
+  assert.ok(userB.items[0].id.endsWith("d"));
 });

@@ -20,7 +20,7 @@ function isDefinitiveStartRejection(error) {
   return Number.isInteger(error?.status) && error.status >= 400 && error.status < 500;
 }
 
-export default function useStudySession() {
+export default function useStudySession(enabled = true) {
   const [session, setSession] = useState(null);
   const [recoveryRequired, setRecoveryRequired] = useState(false);
   const [ready, setReady] = useState(false);
@@ -47,6 +47,13 @@ export default function useStudySession() {
   }, []);
 
   useEffect(() => {
+    if (!enabled) {
+      setReady(false);
+      setSession(null);
+      setRecoveryRequired(false);
+      setMessage("Sign in to load study sessions.");
+      return undefined;
+    }
     let mounted = true;
     api.getCurrentStudySession()
       .then(({ session: current }) => {
@@ -61,7 +68,7 @@ export default function useStudySession() {
       })
       .finally(() => { if (mounted) setReady(true); });
     return () => { mounted = false; };
-  }, []);
+  }, [enabled]);
 
   const start = useCallback(async (plannedDurationSeconds, associations = {}) => {
     setBusy(true);

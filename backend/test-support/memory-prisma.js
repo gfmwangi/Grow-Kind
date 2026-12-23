@@ -70,9 +70,13 @@ function createMemoryPrisma({ now = new Date("2026-12-17T10:00:00.000Z") } = {})
   const tx = {
     $queryRaw: async () => [{ now: new Date(currentTime) }],
     subject: {
-      findUnique: async ({ where }) => copy(subjects.get(where.id) || null),
-      findMany: async ({ orderBy = [] } = {}) => {
-        const rows = [...subjects.values()].map(copy);
+      findUnique: async ({ where }) => {
+        const subject = subjects.get(where.id);
+        return subject && matchesWhere(subject, where) ? copy(subject) : null;
+      },
+      findFirst: async ({ where = {} } = {}) => copy([...subjects.values()].find(row => matchesWhere(row, where)) || null),
+      findMany: async ({ where = {}, orderBy = [] } = {}) => {
+        const rows = [...subjects.values()].filter(row => matchesWhere(row, where)).map(copy);
         if (orderBy.length) rows.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
         return rows;
       },
@@ -80,6 +84,7 @@ function createMemoryPrisma({ now = new Date("2026-12-17T10:00:00.000Z") } = {})
       create: async ({ data }) => {
         const subject = {
           id: data.id || randomUUID(), name: data.name,
+          userId: data.userId ?? null,
           createdAt: new Date(currentTime), updatedAt: new Date(currentTime)
         };
         subjects.set(subject.id, subject);
@@ -87,14 +92,14 @@ function createMemoryPrisma({ now = new Date("2026-12-17T10:00:00.000Z") } = {})
       },
       update: async ({ where, data }) => {
         const subject = subjects.get(where.id);
-        if (!subject) throw prismaError("P2025", "Subject not found.");
+        if (!subject || !matchesWhere(subject, where)) throw prismaError("P2025", "Subject not found.");
         applyData(subject, data);
         subject.updatedAt = new Date(currentTime);
         return copy(subject);
       },
       delete: async ({ where }) => {
         const subject = subjects.get(where.id);
-        if (!subject) throw prismaError("P2025", "Subject not found.");
+        if (!subject || !matchesWhere(subject, where)) throw prismaError("P2025", "Subject not found.");
         if ([...tasks.values()].some(task => task.subjectId === where.id)) {
           throw prismaError("P2003", "Subject is referenced by tasks.");
         }
@@ -108,6 +113,10 @@ function createMemoryPrisma({ now = new Date("2026-12-17T10:00:00.000Z") } = {})
     task: {
       findUnique: async ({ where, include }) => {
         const task = tasks.get(where.id);
+        return task && matchesWhere(task, where) ? withSubject(task, subjects, include) : null;
+      },
+      findFirst: async ({ where = {}, include } = {}) => {
+        const task = [...tasks.values()].find(row => matchesWhere(row, where));
         return task ? withSubject(task, subjects, include) : null;
       },
       findMany: async ({ where = {}, orderBy = [], take = Infinity, include } = {}) => {
@@ -124,9 +133,12 @@ function createMemoryPrisma({ now = new Date("2026-12-17T10:00:00.000Z") } = {})
       },
       count: async ({ where = {} } = {}) => [...tasks.values()].filter(row => matchesWhere(row, where)).length,
       create: async ({ data, include }) => {
-        if (!subjects.has(data.subjectId)) throw prismaError("P2003", "Subject does not exist.");
+        const subject = subjects.get(data.subjectId);
+        if (!subject || (subject.userId ?? null) !== (data.userId ?? null)) {
+          throw prismaError("P2003", "Subject does not exist or has a different owner.");
+        }
         const task = {
-          id: data.id || randomUUID(), subjectId: data.subjectId, title: data.title,
+          id: data.id || randomUUID(), subjectId: data.subjectId, userId: data.userId ?? null, title: data.title,
           description: data.description ?? null, priority: data.priority || "MEDIUM",
           status: data.status || "TODO", dueDate: copy(data.dueDate ?? null),
           completedAt: copy(data.completedAt ?? null), createdAt: new Date(currentTime), updatedAt: new Date(currentTime)
@@ -136,9 +148,12 @@ function createMemoryPrisma({ now = new Date("2026-12-17T10:00:00.000Z") } = {})
       },
       update: async ({ where, data, include }) => {
         const task = tasks.get(where.id);
-        if (!task) throw prismaError("P2025", "Task not found.");
+        if (!task || !matchesWhere(task, where)) throw prismaError("P2025", "Task not found.");
         const nextSubjectId = data.subjectId || task.subjectId;
-        if (!subjects.has(nextSubjectId)) throw prismaError("P2003", "Subject does not exist.");
+        const destination = subjects.get(nextSubjectId);
+        if (!destination || (destination.userId ?? null) !== (task.userId ?? null)) {
+          throw prismaError("P2003", "Subject does not exist or has a different owner.");
+        }
         if (nextSubjectId !== task.subjectId && [...sessions.values()].some(session => session.taskId === task.id)) {
           throw prismaError("P2003", "Task is referenced by sessions.");
         }
@@ -148,7 +163,7 @@ function createMemoryPrisma({ now = new Date("2026-12-17T10:00:00.000Z") } = {})
       },
       delete: async ({ where }) => {
         const task = tasks.get(where.id);
-        if (!task) throw prismaError("P2025", "Task not found.");
+        if (!task || !matchesWhere(task, where)) throw prismaError("P2025", "Task not found.");
         tasks.delete(where.id);
         for (const session of sessions.values()) {
           if (session.taskId === where.id) {
@@ -160,18 +175,27 @@ function createMemoryPrisma({ now = new Date("2026-12-17T10:00:00.000Z") } = {})
       }
     },
     studySession: {
-      findUnique: async ({ where }) => copy(sessions.get(where.id) || null),
-      findFirst: async ({ where }) => copy([...sessions.values()].find(session => session.status === where.status) || null),
+      findUnique: async ({ where }) => {
+        const session = sessions.get(where.id);
+        return session && matchesWhere(session, where) ? copy(session) : null;
+      },
+      findFirst: async ({ where = {} }) => copy([...sessions.values()].find(session => matchesWhere(session, where)) || null),
       create: async ({ data }) => {
+        const userId = data.userId ?? null;
         if ((data.status || "IN_PROGRESS") === "IN_PROGRESS"
-          && [...sessions.values()].some(session => session.status === "IN_PROGRESS")) {
+          && [...sessions.values()].some(session => session.status === "IN_PROGRESS"
+            && (session.userId ?? null) === userId)) {
           throw prismaError("P2002", "Unique active session index violation.");
         }
         if (sessions.has(data.id)) throw prismaError("P2002", "Session ID already exists.");
-        if (data.subjectId && !subjects.has(data.subjectId)) throw prismaError("P2003", "Subject does not exist.");
+        if (data.subjectId) {
+          const subject = subjects.get(data.subjectId);
+          if (!subject || (subject.userId ?? null) !== userId) throw prismaError("P2003", "Subject does not exist or has a different owner.");
+        }
         if (data.taskId) {
           const task = tasks.get(data.taskId);
-          if (!task || task.subjectId !== data.taskSubjectId || data.taskSubjectId !== data.subjectId) {
+          if (!task || (task.userId ?? null) !== userId || task.subjectId !== data.taskSubjectId
+            || data.taskSubjectId !== data.subjectId) {
             throw prismaError("P2003", "Task and subject association is inconsistent.");
           }
         }
@@ -190,6 +214,7 @@ function createMemoryPrisma({ now = new Date("2026-12-17T10:00:00.000Z") } = {})
           subjectId: data.subjectId ?? null,
           taskId: data.taskId ?? null,
           taskSubjectId: data.taskSubjectId ?? null,
+          userId,
           subjectNameAtStart: data.subjectNameAtStart ?? null,
           taskTitleAtStart: data.taskTitleAtStart ?? null,
           createdAt: copy(data.startedAt || currentTime),
@@ -200,7 +225,7 @@ function createMemoryPrisma({ now = new Date("2026-12-17T10:00:00.000Z") } = {})
       },
       updateMany: async ({ where, data }) => {
         const session = sessions.get(where.id);
-        if (!session || session.status !== where.status || session.version !== where.version) return { count: 0 };
+        if (!session || !matchesWhere(session, where)) return { count: 0 };
         applyData(session, data);
         return { count: 1 };
       },

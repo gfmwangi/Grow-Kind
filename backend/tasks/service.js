@@ -10,14 +10,14 @@ const STATUSES = new Set(["TODO", "IN_PROGRESS", "COMPLETED"]);
 const PRIORITIES = new Set(["LOW", "MEDIUM", "HIGH"]);
 const LIST_FIELDS = new Set(["subjectId", "status", "priority", "dueFrom", "dueTo", "dueState", "asOf", "limit", "cursor"]);
 const FILTER_KEYS = ["asOf", "dueFrom", "dueState", "dueTo", "priority", "status", "subjectId"];
-const CURSOR_KEYS = ["filters", "position", "version"];
+const CURSOR_KEYS = ["filters", "position", "userId", "version"];
 const POSITION_KEYS = ["dueDate", "id"];
 
-function taskDto(task) {
+function taskDto(task, userId) {
   return {
     id: task.id,
     subjectId: task.subjectId,
-    subject: task.subject ? { id: task.subject.id, name: task.subject.name } : null,
+    subject: task.subject?.userId === userId ? { id: task.subject.id, name: task.subject.name } : null,
     title: task.title,
     description: task.description,
     priority: task.priority,
@@ -69,8 +69,9 @@ function normalizeFilters(query = {}, fixedSubjectId) {
   return { subjectId, status, priority, dueFrom, dueTo, dueState, asOf };
 }
 
-function validCursorPayload(payload, filters) {
+function validCursorPayload(payload, filters, userId) {
   if (Object.keys(payload).sort().join(",") !== CURSOR_KEYS.join(",") || payload.version !== 1) return false;
+  if (typeof payload.userId !== "string" || payload.userId.toLowerCase() !== userId.toLowerCase()) return false;
   if (!isRecord(payload.filters) || Object.keys(payload.filters).sort().join(",") !== FILTER_KEYS.join(",")) return false;
   if (FILTER_KEYS.some(key => payload.filters[key] !== filters[key])) return false;
   if (!isRecord(payload.position) || Object.keys(payload.position).sort().join(",") !== POSITION_KEYS.join(",")) return false;
@@ -130,7 +131,7 @@ function createTaskService(prisma, { cursorSecret } = {}) {
     return data;
   }
 
-  async function listTasks(query = {}, fixedSubjectId) {
+  async function listTasks(userId, query = {}, fixedSubjectId) {
     if (fixedSubjectId && !isUuid(fixedSubjectId)) invalid("Subject ID must be a UUID.");
     const filters = normalizeFilters(query, fixedSubjectId?.toLowerCase());
     const limitValue = scalarQuery(query, "limit");
@@ -138,11 +139,13 @@ function createTaskService(prisma, { cursorSecret } = {}) {
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) invalid("limit must be an integer from 1 to 100.");
     const cursor = scalarQuery(query, "cursor");
 
-    if (fixedSubjectId && !await prisma.subject.findUnique({ where: { id: fixedSubjectId.toLowerCase() } })) {
+    if (fixedSubjectId && !await prisma.subject.findFirst({
+      where: { id: fixedSubjectId.toLowerCase(), userId }
+    })) {
       notFound("subject");
     }
 
-    const conditions = [];
+    const conditions = [{ userId }];
     if (filters.subjectId) conditions.push({ subjectId: filters.subjectId });
     if (filters.status) conditions.push({ status: filters.status });
     if (filters.priority) conditions.push({ priority: filters.priority });
@@ -159,7 +162,7 @@ function createTaskService(prisma, { cursorSecret } = {}) {
     }
 
     if (cursor !== undefined) {
-      const payload = decodeSignedCursor(cursor, key, value => validCursorPayload(value, filters));
+      const payload = decodeSignedCursor(cursor, key, value => validCursorPayload(value, filters, userId));
       if (!payload) invalid("cursor is malformed, invalid, or does not match the current filters.");
       addCursorCondition(conditions, payload.position);
     }
@@ -168,59 +171,59 @@ function createTaskService(prisma, { cursorSecret } = {}) {
       where: conditions.length ? { AND: conditions } : {},
       orderBy: [{ dueDate: { sort: "asc", nulls: "last" } }, { id: "asc" }],
       take: limit + 1,
-      include: { subject: { select: { id: true, name: true } } }
+      include: { subject: { select: { id: true, name: true, userId: true } } }
     });
     const hasMore = rows.length > limit;
     const page = hasMore ? rows.slice(0, limit) : rows;
     const last = page[page.length - 1];
     const nextCursor = hasMore ? encodeSignedCursor({
-      filters,
+      filters, userId,
       position: { dueDate: isoDate(last.dueDate), id: last.id }
     }, key) : null;
-    return { items: page.map(taskDto), nextCursor };
+    return { items: page.map(task => taskDto(task, userId)), nextCursor };
   }
 
-  async function getTask(id) {
+  async function getTask(id, userId) {
     if (!isUuid(id)) invalid("Task ID must be a UUID.");
-    const task = await prisma.task.findUnique({
-      where: { id: id.toLowerCase() }, include: { subject: { select: { id: true, name: true } } }
+    const task = await prisma.task.findFirst({
+      where: { id: id.toLowerCase(), userId }, include: { subject: true }
     });
     if (!task) notFound("task");
-    return { task: taskDto(task) };
+    return { task: taskDto(task, userId) };
   }
 
-  async function createTask(subjectId, input) {
+  async function createTask(userId, subjectId, input) {
     if (!isUuid(subjectId)) invalid("Subject ID must be a UUID.");
     const data = parseTaskInput(input, { create: true });
     const status = data.status || "TODO";
     const timestamp = status === "COMPLETED" ? new Date() : null;
     try {
       const task = await prisma.$transaction(async tx => {
-        const subject = await tx.subject.findUnique({ where: { id: subjectId.toLowerCase() } });
+        const subject = await tx.subject.findFirst({ where: { id: subjectId.toLowerCase(), userId } });
         if (!subject) notFound("subject");
         return tx.task.create({
-          data: { ...data, subjectId: subject.id, status, completedAt: timestamp },
-          include: { subject: { select: { id: true, name: true } } }
+          data: { ...data, subjectId: subject.id, userId, status, completedAt: timestamp },
+          include: { subject: true }
         });
       }, { isolationLevel: "Serializable" });
-      return { task: taskDto(task) };
+      return { task: taskDto(task, userId) };
     } catch (error) {
       if (error?.code === "P2003" || error?.code === "P2025") notFound("subject");
       throw error;
     }
   }
 
-  async function updateTask(id, input) {
+  async function updateTask(id, userId, input) {
     if (!isUuid(id)) invalid("Task ID must be a UUID.");
     const data = parseTaskInput(input);
     try {
       const task = await prisma.$transaction(async tx => {
-        const existing = await tx.task.findUnique({ where: { id: id.toLowerCase() } });
+        const existing = await tx.task.findFirst({ where: { id: id.toLowerCase(), userId } });
         if (!existing) notFound("task");
         if (data.subjectId && data.subjectId !== existing.subjectId) {
-          const destination = await tx.subject.findUnique({ where: { id: data.subjectId } });
+          const destination = await tx.subject.findFirst({ where: { id: data.subjectId, userId } });
           if (!destination) notFound("subject");
-          if (await tx.studySession.count({ where: { taskId: existing.id } }) > 0) {
+          if (await tx.studySession.count({ where: { taskId: existing.id, userId } }) > 0) {
             conflict("TASK_SUBJECT_LOCKED", "A task linked to study sessions cannot be reassigned.");
           }
         }
@@ -231,11 +234,11 @@ function createTaskService(prisma, { cursorSecret } = {}) {
             : null;
         }
         return tx.task.update({
-          where: { id: existing.id }, data,
-          include: { subject: { select: { id: true, name: true } } }
+          where: { id: existing.id, userId }, data,
+          include: { subject: true }
         });
       }, { isolationLevel: "Serializable" });
-      return { task: taskDto(task) };
+      return { task: taskDto(task, userId) };
     } catch (error) {
       if (error?.code === "P2025") notFound("task");
       if (error?.code === "P2003") conflict("TASK_SUBJECT_LOCKED", "The task's subject cannot be changed while a study session references it.");
@@ -244,10 +247,10 @@ function createTaskService(prisma, { cursorSecret } = {}) {
     }
   }
 
-  async function deleteTask(id) {
+  async function deleteTask(id, userId) {
     if (!isUuid(id)) invalid("Task ID must be a UUID.");
     try {
-      await prisma.task.delete({ where: { id: id.toLowerCase() } });
+      await prisma.task.delete({ where: { id: id.toLowerCase(), userId } });
       return { deleted: true };
     } catch (error) {
       if (error?.code === "P2025") notFound("task");

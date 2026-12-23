@@ -7,6 +7,9 @@
   }
   root.GrowKindSessionApi = sessionApi;
 })(globalThis, function createSessionApi() {
+  let csrfToken = null;
+  let authSessionRequest = null;
+
   class SessionApiError extends Error {
     constructor(message, status, code, payload) {
       super(message);
@@ -18,9 +21,15 @@
   }
 
   async function requestJson(url, options, fetchImpl = globalThis.fetch) {
+    const requestOptions = { ...options, credentials: "same-origin" };
+    const headers = { ...(options?.headers || {}) };
+    if (csrfToken && requestOptions.method && requestOptions.method !== "GET" && requestOptions.method !== "HEAD") {
+      headers["X-CSRF-Token"] = csrfToken;
+    }
+    requestOptions.headers = headers;
     let response;
     try {
-      response = await fetchImpl(url, options);
+      response = await fetchImpl(url, requestOptions);
     } catch (error) {
       throw new SessionApiError("Could not reach the session service.", 0, "NETWORK_ERROR", null);
     }
@@ -33,6 +42,10 @@
     }
 
     if (!response.ok) {
+      if (response.status === 401 && !url.startsWith("/api/auth/")) {
+        csrfToken = null;
+        globalThis.dispatchEvent?.(new Event("growkind:auth-expired"));
+      }
       throw new SessionApiError(
         payload?.error || "The session request failed.",
         response.status,
@@ -41,6 +54,64 @@
       );
     }
     return payload;
+  }
+
+  function setCsrfToken(token) {
+    csrfToken = typeof token === "string" && token ? token : null;
+  }
+
+  function getAuthenticationSession(fetchImpl = globalThis.fetch) {
+    if (!authSessionRequest) {
+      authSessionRequest = requestJson("/api/auth/session", { method: "GET" }, fetchImpl)
+        .then(result => {
+          if (result?.authenticated === true
+            && result.user && typeof result.user.email === "string"
+            && typeof result.csrfToken === "string" && result.csrfToken.length > 0) {
+            setCsrfToken(result.csrfToken);
+            return result;
+          }
+          if (result?.authenticated === false && result.user === null && result.csrfToken === null) {
+            setCsrfToken(null);
+            return result;
+          }
+          throw new SessionApiError("The authentication service returned an invalid session response.", 502, "AUTH_RESPONSE_INVALID", result);
+        })
+        .finally(() => { authSessionRequest = null; });
+    }
+    return authSessionRequest;
+  }
+
+  async function authenticate(path, email, password, fetchImpl = globalThis.fetch) {
+    const result = await postJson(path, { email, password }, fetchImpl);
+    if (!result?.user || typeof result.user.email !== "string"
+      || typeof result.csrfToken !== "string" || result.csrfToken.length === 0) {
+      throw new SessionApiError("The authentication service returned an invalid sign-in response.", 502, "AUTH_RESPONSE_INVALID", result);
+    }
+    setCsrfToken(result.csrfToken);
+    return result;
+  }
+
+  function register(email, password, fetchImpl = globalThis.fetch) {
+    return authenticate("/api/auth/register", email, password, fetchImpl);
+  }
+
+  function login(email, password, fetchImpl = globalThis.fetch) {
+    return authenticate("/api/auth/login", email, password, fetchImpl);
+  }
+
+  async function logout(fetchImpl = globalThis.fetch) {
+    try {
+      try {
+        return await requestJson("/api/auth/logout", { method: "POST" }, fetchImpl);
+      } catch (error) {
+        if (error?.code !== "CSRF_REJECTED") throw error;
+        const current = await getAuthenticationSession(fetchImpl);
+        if (!current.authenticated) return null;
+        return await requestJson("/api/auth/logout", { method: "POST" }, fetchImpl);
+      }
+    } finally {
+      setCsrfToken(null);
+    }
   }
 
   function postJson(path, body, fetchImpl) {
@@ -58,6 +129,7 @@
   async function postCompletedSession(date, fetchImpl = globalThis.fetch) {
     const response = await fetchImpl("/api/sessions", {
       method: "POST",
+      credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ date })
     });
@@ -126,6 +198,11 @@
 
   return {
     SessionApiError,
+    getAuthenticationSession,
+    register,
+    login,
+    logout,
+    setCsrfToken,
     postCompletedSession,
     getCurrentStudySession,
     getSubjects,

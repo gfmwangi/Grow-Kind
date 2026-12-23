@@ -43,7 +43,7 @@ function createStudySessionRouter(getService, getStatisticsService = getService)
   router.get("/statistics", (request, response, next) => serviceFor(request, response, next, async (statistics) => {
     const range = rangeFromQuery(request.query);
     if (range?.error) return { status: 400, body: { error: range.error, code: "VALIDATION_ERROR" } };
-    const result = await statistics.getStatistics(range || {});
+    const result = await statistics.getStatistics({ ...(range || {}), userId: request.user.id });
     return { body: result };
   }, getStatisticsService));
 
@@ -55,7 +55,7 @@ function createStudySessionRouter(getService, getStatisticsService = getService)
       return { status: 400, body: { error: "limit must be an integer from 1 to 100.", code: "VALIDATION_ERROR" } };
     }
     const result = await statistics.getHistory({
-      ...(range || {}), limit: parsedLimit, cursor: request.query.cursor
+      ...(range || {}), limit: parsedLimit, cursor: request.query.cursor, userId: request.user.id
     });
     if (result.error) return { status: 400, body: { error: result.error, code: "VALIDATION_ERROR" } };
     return { body: result };
@@ -75,18 +75,18 @@ function createStudySessionRouter(getService, getStatisticsService = getService)
     if (taskId && !subjectId) {
       return { status: 400, body: { error: "subjectId is required when taskId is supplied.", code: "VALIDATION_ERROR" } };
     }
-    const result = await service.start({ id, plannedDurationSeconds, subjectId, taskId });
+    const result = await service.start({ userId: request.user.id, id, plannedDurationSeconds, subjectId, taskId });
     return { status: result.replayed ? 200 : 201, body: result };
   }));
 
   router.get("/current", (request, response, next) => serviceFor(request, response, next, async (service) => ({
-    body: await service.getCurrent()
+    body: await service.getCurrent(request.user.id)
   })));
 
   router.post("/:id/pause", validateSessionId, (request, response, next) => serviceFor(request, response, next, async (service) => {
     const version = expectedVersion(request.body);
     if (version === null) return { status: 400, body: { error: "expectedVersion must be a non-negative integer.", code: "VALIDATION_ERROR" } };
-    return { body: await service.pause({ id: request.params.id, expectedVersion: version }) };
+    return { body: await service.pause({ id: request.params.id, userId: request.user.id, expectedVersion: version }) };
   }));
 
   router.post("/:id/resume", validateSessionId, (request, response, next) => serviceFor(request, response, next, async (service) => {
@@ -96,7 +96,7 @@ function createStudySessionRouter(getService, getStatisticsService = getService)
     if (typeof recover !== "boolean") {
       return { status: 400, body: { error: "recover must be a boolean.", code: "VALIDATION_ERROR" } };
     }
-    return { body: await service.resume({ id: request.params.id, expectedVersion: version, recover }) };
+    return { body: await service.resume({ id: request.params.id, userId: request.user.id, expectedVersion: version, recover }) };
   }));
 
   router.post("/:id/checkpoints", validateSessionId, (request, response, next) => serviceFor(request, response, next, async (service) => {
@@ -110,6 +110,7 @@ function createStudySessionRouter(getService, getStatisticsService = getService)
     }
     return { body: await service.checkpoint({
       id: request.params.id,
+      userId: request.user.id,
       operationId,
       expectedSequence,
       expectedVersion
@@ -121,6 +122,7 @@ function createStudySessionRouter(getService, getStatisticsService = getService)
     if (version === null) return { status: 400, body: { error: "expectedVersion must be a non-negative integer.", code: "VALIDATION_ERROR" } };
     return { body: await service.complete({
       id: request.params.id,
+      userId: request.user.id,
       expectedVersion: version,
       completedOn: request.body?.completedOn
     }) };
@@ -135,6 +137,7 @@ function createStudySessionRouter(getService, getStatisticsService = getService)
     }
     return { body: await service.abandon({
       id: request.params.id,
+      userId: request.user.id,
       expectedVersion: version,
       discardUncheckpointed
     }) };
