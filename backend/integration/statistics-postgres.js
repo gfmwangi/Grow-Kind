@@ -13,11 +13,16 @@ const { createStatisticsService } = require("../statistics/service");
 const prisma = createPrismaClient({ connectionString: databaseTarget.connectionString });
 const service = createStatisticsService(prisma);
 const sessionIds = [];
+const userIds = [randomUUID(), randomUUID()];
+const userId = userIds[0];
 const baselineId = "legacy-json-v1";
 let baselineCreated = false;
 
 before(async () => {
   await prisma.$connect();
+  for (const [index, id] of userIds.entries()) {
+    await prisma.user.create({ data: { id, email: `phase5-stat-${id}@integration.test`, passwordHash: `test-hash-${index}` } });
+  }
   const existing = await prisma.legacyStatisticsBaseline.findUnique({ where: { id: baselineId } });
   if (existing) throw new Error("Statistics integration tests require no pre-existing legacy baseline in grow_kind_test.");
   const sourceSha256 = crypto.createHash("sha256").update(randomUUID()).digest("hex");
@@ -32,9 +37,11 @@ before(async () => {
 
   const completedOn = new Date("2026-12-18T00:00:00.000Z");
   const fixtures = [
-    { status: "COMPLETED", endedAt: new Date("2026-12-18T12:00:00.000Z"), plannedDurationSeconds: 60, actualDurationSeconds: 60, activeDurationRemainderMilliseconds: 432, completedOn },
-    { status: "COMPLETED", endedAt: new Date("2026-12-18T11:00:00.000Z"), plannedDurationSeconds: 30, actualDurationSeconds: 30, activeDurationRemainderMilliseconds: 999, completedOn },
-    { status: "ABANDONED", endedAt: new Date("2026-12-18T10:00:00.000Z"), actualDurationSeconds: 20, activeDurationRemainderMilliseconds: 500, completedOn: null }
+    { status: "COMPLETED", userId, endedAt: new Date("2026-12-18T12:00:00.000Z"), plannedDurationSeconds: 60, actualDurationSeconds: 60, activeDurationRemainderMilliseconds: 432, completedOn },
+    { status: "COMPLETED", userId, endedAt: new Date("2026-12-18T11:00:00.000Z"), plannedDurationSeconds: 30, actualDurationSeconds: 30, activeDurationRemainderMilliseconds: 999, completedOn },
+    { status: "ABANDONED", userId, endedAt: new Date("2026-12-18T10:00:00.000Z"), actualDurationSeconds: 20, activeDurationRemainderMilliseconds: 500, completedOn: null },
+    { status: "COMPLETED", userId: userIds[1], endedAt: new Date("2026-12-18T09:00:00.000Z"), plannedDurationSeconds: 60, actualDurationSeconds: 90, activeDurationRemainderMilliseconds: 0, completedOn },
+    { status: "COMPLETED", userId: null, endedAt: new Date("2026-12-18T08:00:00.000Z"), plannedDurationSeconds: 60, actualDurationSeconds: 120, activeDurationRemainderMilliseconds: 0, completedOn }
   ];
   for (const fixture of fixtures) {
     const id = randomUUID();
@@ -47,6 +54,7 @@ before(async () => {
       activeDurationRemainderMilliseconds: fixture.activeDurationRemainderMilliseconds,
       activeSegmentStartedAt: null,
       status: fixture.status,
+      userId: fixture.userId,
       completedOn: fixture.completedOn
     } });
     sessionIds.push(id);
@@ -59,22 +67,23 @@ after(async () => {
     await prisma.legacyStatisticsDailyCount.deleteMany({ where: { baselineId } });
     await prisma.legacyStatisticsBaseline.deleteMany({ where: { id: baselineId } });
   }
+  await prisma.user.deleteMany({ where: { id: { in: userIds } } });
   await prisma.$disconnect();
 });
 
-test("PostgreSQL statistics preserve baseline discrepancy, exclude abandoned rows, and paginate completed history", async () => {
-  const stats = await service.getStatistics({ from: "2026-12-18", to: "2026-12-18" });
-  assert.equal(stats.totalSessions, 7);
-  assert.equal(stats.todaySessions, 5);
-  assert.equal(stats.historicalBaseline.discrepancy, 2);
+test("personal PostgreSQL statistics exclude other owners, ownerless rows, abandoned sessions, and the shared baseline", async () => {
+  const stats = await service.getStatistics({ from: "2026-12-18", to: "2026-12-18", userId });
+  assert.equal(stats.totalSessions, 2);
+  assert.equal(stats.todaySessions, 2);
+  assert.equal(stats.historicalBaseline, null);
   assert.equal(stats.postgresCompletedSessions, 2);
   assert.equal(stats.actualStudyTimeMilliseconds, 91431);
 
-  const first = await service.getHistory({ from: "2026-12-18", to: "2026-12-18", limit: 1 });
+  const first = await service.getHistory({ from: "2026-12-18", to: "2026-12-18", limit: 1, userId });
   assert.equal(first.items.length, 1);
   assert.equal(first.items[0].endedAt, "2026-12-18T12:00:00.000Z");
   assert.ok(first.nextCursor);
-  const second = await service.getHistory({ from: "2026-12-18", to: "2026-12-18", limit: 1, cursor: first.nextCursor });
+  const second = await service.getHistory({ from: "2026-12-18", to: "2026-12-18", limit: 1, cursor: first.nextCursor, userId });
   assert.equal(second.items.length, 1);
   assert.equal(second.items[0].endedAt, "2026-12-18T11:00:00.000Z");
   assert.equal(second.nextCursor, null);

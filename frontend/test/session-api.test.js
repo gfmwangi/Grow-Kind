@@ -3,7 +3,7 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const sessionApi = require("../session-api");
-const { postCompletedSession, getCurrentStudySession, getSubjects, getSubjectTasks, getStudyStatistics, getStudySessionHistory, startStudySession, pauseStudySession, resumeStudySession, checkpointStudySession, completeStudySession, abandonStudySession, SessionApiError } = sessionApi;
+const { postCompletedSession, getAuthenticationSession, register, login, logout, setCsrfToken, getCurrentStudySession, getSubjects, getSubjectTasks, getStudyStatistics, getStudySessionHistory, startStudySession, pauseStudySession, resumeStudySession, checkpointStudySession, completeStudySession, abandonStudySession, SessionApiError } = sessionApi;
 
 test("completed session request preserves the existing API contract", async () => {
   let request;
@@ -97,4 +97,46 @@ test("statistics and history helpers preserve date filters and cursor pagination
   await getStudySessionHistory({ from: "2026-12-01", to: "2026-12-18", limit: 10, cursor: "opaque" }, fetchImpl);
   assert.equal(requests[0].url, "/api/study-sessions/statistics?from=2026-12-01&to=2026-12-18");
   assert.equal(requests[1].url, "/api/study-sessions/history?limit=10&from=2026-12-01&to=2026-12-18&cursor=opaque");
+});
+
+test("authentication helpers follow backend response contracts and include same-origin credentials", async () => {
+  const calls = [];
+  const fetchImpl = async (url, options) => {
+    calls.push({ url, options });
+    if (url === "/api/auth/session") return { ok: true, status: 200, json: async () => ({ authenticated: true, user: { id: "user-1", email: "a@example.com" }, csrfToken: "session-csrf" }) };
+    if (url === "/api/auth/register") return { ok: true, status: 201, json: async () => ({ user: { id: "user-2", email: "b@example.com" }, csrfToken: "register-csrf" }) };
+    if (url === "/api/auth/login") return { ok: true, status: 200, json: async () => ({ user: { id: "user-1", email: "a@example.com" }, csrfToken: "login-csrf" }) };
+    return { ok: true, status: 204, json: async () => null };
+  };
+
+  const [first, duplicate] = await Promise.all([
+    getAuthenticationSession(fetchImpl),
+    getAuthenticationSession(fetchImpl)
+  ]);
+  assert.deepEqual(first, duplicate);
+  assert.equal(calls.filter(call => call.url === "/api/auth/session").length, 1);
+  assert.equal(calls[0].options.credentials, "same-origin");
+  assert.deepEqual(await register("b@example.com", "a sufficiently long password", fetchImpl), {
+    user: { id: "user-2", email: "b@example.com" }, csrfToken: "register-csrf"
+  });
+  assert.deepEqual(await login("a@example.com", "another sufficiently long password", fetchImpl), {
+    user: { id: "user-1", email: "a@example.com" }, csrfToken: "login-csrf"
+  });
+  await getCurrentStudySession(fetchImpl);
+  assert.equal(calls.at(-1).options.credentials, "same-origin");
+  await logout(fetchImpl);
+  assert.equal(calls.at(-1).url, "/api/auth/logout");
+  assert.equal(calls.at(-1).options.headers["X-CSRF-Token"], "login-csrf");
+  setCsrfToken(null);
+});
+
+test("unauthenticated bootstrap clears CSRF state and login errors keep backend details", async () => {
+  setCsrfToken("old-session-token");
+  const session = await getAuthenticationSession(async () => ({
+    ok: true, status: 200, json: async () => ({ authenticated: false, user: null, csrfToken: null })
+  }));
+  assert.equal(session.authenticated, false);
+  await assert.rejects(login("a@example.com", "incorrect password", async () => ({
+    ok: false, status: 401, json: async () => ({ error: "Email or password is incorrect.", code: "INVALID_CREDENTIALS" })
+  })), error => error.status === 401 && error.code === "INVALID_CREDENTIALS");
 });

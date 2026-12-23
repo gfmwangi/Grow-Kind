@@ -30,7 +30,7 @@ function sessionDto(overrides = {}) {
   };
 }
 
-function installApi({ current = null, subjects = [], tasksBySubject = {}, startFailureOnce = false, commitStartThenLoseResponse = false, clearTaskAssociationAfterLostStart = false, activeSessionExistsOnce = false, conflictSession = null, completeFailureOnce = false, failCurrentReadAfterLostCompletion = false, durationNotMetOnce = false, pauseFailureOnce = false, resumeFailureOnce = false, checkpointFailureOnce = false, abandonFailureOnce = false, failCurrentReadAfterLostAbandon = false, holdFirstCheckpoint = false, historyPages = [{ items: [], nextCursor: null }], historyHandler } = {}) {
+function installApi({ current = null, subjects = [], tasksBySubject = {}, authSession = { authenticated: true, user: { id: "user-1", email: "learner@example.com" }, csrfToken: "csrf-session" }, holdAuthBootstrap = false, startFailureOnce = false, commitStartThenLoseResponse = false, clearTaskAssociationAfterLostStart = false, activeSessionExistsOnce = false, conflictSession = null, completeFailureOnce = false, failCurrentReadAfterLostCompletion = false, durationNotMetOnce = false, pauseFailureOnce = false, resumeFailureOnce = false, checkpointFailureOnce = false, abandonFailureOnce = false, failCurrentReadAfterLostAbandon = false, holdFirstCheckpoint = false, historyPages = [{ items: [], nextCursor: null }], historyHandler } = {}) {
   let session = current;
   let completionFailed = false;
   let startFailed = false;
@@ -44,13 +44,22 @@ function installApi({ current = null, subjects = [], tasksBySubject = {}, startF
   let abandonFailed = false;
   let abandonCurrentReadFailed = false;
   let checkpointResponseRelease;
+  let authBootstrapRelease;
   const checkpointReceipts = new Map();
   let abandonmentTransitions = 0;
   const calls = [];
   const fetchMock = vi.fn(async (url, options = {}) => {
     const method = options.method || "GET";
     const body = options.body ? JSON.parse(options.body) : {};
-    calls.push({ url, method, body });
+    calls.push({ url, method, body, headers: options.headers || {}, credentials: options.credentials });
+    if (url === "/api/auth/session") {
+      if (holdAuthBootstrap) return new Promise(resolve => { authBootstrapRelease = () => resolve(response(authSession)); });
+      return response(authSession);
+    }
+    if (url === "/api/auth/login" || url === "/api/auth/register") {
+      return response({ user: { id: "user-1", email: body.email }, csrfToken: "csrf-issued" }, url.endsWith("register") ? 201 : 200);
+    }
+    if (url === "/api/auth/logout") return response(null, 204);
     if (url.startsWith("/api/study-sessions/statistics")) return response({
       totalSessions: 8, todaySessions: 3, actualStudyTimeMilliseconds: 3600000,
       historicalBaseline: { discrepancy: 0 }
@@ -159,7 +168,7 @@ function installApi({ current = null, subjects = [], tasksBySubject = {}, startF
     throw new Error("Unexpected request: " + method + " " + url);
   });
   vi.stubGlobal("fetch", fetchMock);
-  return { fetchMock, calls, getSession: () => session, getAbandonmentTransitions: () => abandonmentTransitions, releaseCheckpoint: () => checkpointResponseRelease?.() };
+  return { fetchMock, calls, getSession: () => session, getAbandonmentTransitions: () => abandonmentTransitions, releaseCheckpoint: () => checkpointResponseRelease?.(), releaseAuthBootstrap: () => authBootstrapRelease?.() };
 }
 
 afterEach(() => {
@@ -169,10 +178,120 @@ afterEach(() => {
 });
 
 describe("React study timer with persisted sessions", () => {
-  it("renders combined totals and labels actual PostgreSQL-tracked study time", async () => {
+  it("waits for authentication bootstrap before making personal-data requests", async () => {
+    const api = installApi({
+      authSession: { authenticated: false, user: null, csrfToken: null },
+      holdAuthBootstrap: true
+    });
+    render(<App />);
+    expect(screen.getByRole("status").textContent).toMatch(/Checking your sign-in session/);
+    expect(api.calls.map(call => call.url)).toEqual(["/api/auth/session"]);
+
+    await act(async () => { api.releaseAuthBootstrap(); await Promise.resolve(); });
+    expect(await screen.findByRole("heading", { name: "Welcome back." })).toBeTruthy();
+    expect(api.calls.some(call => call.url.startsWith("/api/study-sessions") || call.url === "/api/subjects")).toBe(false);
+  });
+
+  it("logs in, retains CSRF only in the API client, and logs out", async () => {
+    const api = installApi({ authSession: { authenticated: false, user: null, csrfToken: null } });
+    render(<App />);
+    await screen.findByRole("heading", { name: "Welcome back." });
+    fireEvent.change(screen.getByLabelText("Email"), { target: { value: "learner@example.com" } });
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "correct horse battery" } });
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+
+    expect(await screen.findByRole("button", { name: "Sign out" })).toBeTruthy();
+    await waitFor(() => expect(api.calls.some(call => call.url === "/api/study-sessions/current")).toBe(true));
+    expect(window.localStorage.getItem("password")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    expect(await screen.findByRole("heading", { name: "Welcome back." })).toBeTruthy();
+    const logout = api.calls.find(call => call.url === "/api/auth/logout");
+    expect(logout.headers["X-CSRF-Token"]).toBe("csrf-issued");
+    expect(logout.credentials).toBe("same-origin");
+  });
+
+  it("shows a generic backend login rejection without entering the application", async () => {
+    const api = installApi({ authSession: { authenticated: false, user: null, csrfToken: null } });
+    api.fetchMock.mockImplementation(async (url, options = {}) => {
+      if (url === "/api/auth/session") return response({ authenticated: false, user: null, csrfToken: null });
+      if (url === "/api/auth/login") return response({ error: "Email or password is incorrect.", code: "INVALID_CREDENTIALS" }, 401);
+      return api.fetchMock.getMockImplementation()(url, options);
+    });
+    render(<App />);
+    await screen.findByRole("heading", { name: "Welcome back." });
+    fireEvent.change(screen.getByLabelText("Email"), { target: { value: "learner@example.com" } });
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "wrong password value" } });
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    expect((await screen.findByRole("alert")).textContent).toMatch(/Email or password is incorrect/);
+    expect(screen.queryByRole("button", { name: "Sign out" })).toBeNull();
+  });
+
+  it("validates registration password length and UTF-8 byte size before sending", async () => {
+    const api = installApi({ authSession: { authenticated: false, user: null, csrfToken: null } });
+    render(<App />);
+    await screen.findByRole("heading", { name: "Welcome back." });
+    fireEvent.click(screen.getByRole("button", { name: "Create an account" }));
+    fireEvent.change(screen.getByLabelText("Email"), { target: { value: "new@example.com" } });
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "short" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create account" }));
+    expect((await screen.findByRole("alert")).textContent).toMatch(/at least 12 characters/);
+    expect(api.calls.some(call => call.url === "/api/auth/register")).toBe(false);
+
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "é".repeat(513) } });
+    fireEvent.click(screen.getByRole("button", { name: "Create account" }));
+    expect((await screen.findByRole("alert")).textContent).toMatch(/1,024 UTF-8 bytes/);
+    expect(api.calls.some(call => call.url === "/api/auth/register")).toBe(false);
+  });
+
+  it("registers successfully and enters the authenticated application", async () => {
+    const api = installApi({ authSession: { authenticated: false, user: null, csrfToken: null } });
+    render(<App />);
+    await screen.findByRole("heading", { name: "Welcome back." });
+    fireEvent.click(screen.getByRole("button", { name: "Create an account" }));
+    fireEvent.change(screen.getByLabelText("Email"), { target: { value: "new@example.com" } });
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "a long password 123" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create account" }));
+    expect(await screen.findByRole("button", { name: "Sign out" })).toBeTruthy();
+    expect(api.calls.filter(call => call.url === "/api/auth/register")).toHaveLength(1);
+    expect(api.calls.find(call => call.url === "/api/auth/register").body).toEqual({ email: "new@example.com", password: "a long password 123" });
+  });
+
+  it("shows a bootstrap network error and retries without loading personal data", async () => {
+    const api = installApi({ authSession: { authenticated: false, user: null, csrfToken: null } });
+    let failBootstrap = true;
+    const originalFetch = api.fetchMock.getMockImplementation();
+    api.fetchMock.mockImplementation(async (url, options = {}) => {
+      if (url === "/api/auth/session" && failBootstrap) throw new TypeError("offline");
+      return originalFetch(url, options);
+    });
+    render(<App />);
+    expect(await screen.findByRole("heading", { name: "Connection unavailable" })).toBeTruthy();
+    expect(api.calls.some(call => call.url === "/api/subjects" || call.url.startsWith("/api/study-sessions"))).toBe(false);
+    failBootstrap = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry connection" }));
+    expect(await screen.findByRole("heading", { name: "Welcome back." })).toBeTruthy();
+  });
+
+  it("returns to the sign-in screen when an authenticated request reports expiry", async () => {
+    const api = installApi();
+    const originalFetch = api.fetchMock.getMockImplementation();
+    api.fetchMock.mockImplementation(async (url, options = {}) => {
+      if (url.startsWith("/api/study-sessions/statistics")) {
+        api.calls.push({ url, method: options.method || "GET", body: {}, headers: options.headers || {}, credentials: options.credentials });
+        return response({ error: "Authentication is required.", code: "AUTHENTICATION_REQUIRED" }, 401);
+      }
+      return originalFetch(url, options);
+    });
+    render(<App />);
+    expect(await screen.findByRole("heading", { name: "Welcome back." })).toBeTruthy();
+    expect(api.calls.some(call => call.url.startsWith("/api/study-sessions/statistics"))).toBe(true);
+  });
+
+  it("renders personal totals and labels study time from the learner's completed sessions", async () => {
     installApi();
     render(<App />);
-    expect(await screen.findByText(/Counts combine preserved historical totals and PostgreSQL sessions/)).toBeTruthy();
+    expect(await screen.findByText(/Personal totals include completed study sessions linked to your account/)).toBeTruthy();
+    expect(screen.getByText("Study time from your completed sessions")).toBeTruthy();
     expect(screen.getByRole("heading", { name: "One thing at a time." })).toBeTruthy();
     expect(screen.getByText("8")).toBeTruthy();
     expect(screen.getByText("3")).toBeTruthy();
@@ -700,6 +819,7 @@ describe("React study timer with persisted sessions", () => {
   it("keeps timer settings and sound preferences in local storage", async () => {
     installApi();
     render(<App />);
+    await screen.findByLabelText("Study minutes");
     fireEvent.change(screen.getByLabelText("Study minutes"), { target: { value: "40" } });
     fireEvent.change(screen.getByLabelText("Break minutes"), { target: { value: "8" } });
     fireEvent.click(screen.getByRole("button", { name: "Save timer lengths" }));

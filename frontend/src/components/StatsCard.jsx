@@ -22,7 +22,7 @@ export default function StatsCard({ stats, message }) {
       </div>
       <div className="stat-item actual-study-time">
         <span className="stat-number">{formatDuration(stats.actualStudyTimeMilliseconds || 0)}</span>
-        <span className="stat-label">Actual study time tracked since PostgreSQL cutover</span>
+        <span className="stat-label">Study time from your completed sessions</span>
       </div>
       <p className="stats-message" role="status">{message}</p>
     </section>
